@@ -1,0 +1,39 @@
+{
+  "procedure": {
+    "address": "0x1806ce360",
+    "name": "sub_1806CE360",
+    "classification": null,
+    "body": {
+      "available": false,
+      "reason": "IDA MCP does not report complete function body ranges."
+    }
+  },
+  "instructions": [
+    "0x1806ce360: push rbx",
+    "0x1806ce362: sub rsp, 20h",
+    "0x1806ce366: mov rax, cs:qword_181415340",
+    "0x1806ce36d: mov ebx, ecx",
+    "0x1806ce36f: lea rcx, qword_181415340",
+    "0x1806ce376: call qword ptr [rax+228h]",
+    "0x1806ce37c: mov rcx, rax",
+    "0x1806ce37f: call sub_1808E0980",
+    "0x1806ce384: test rax, rax",
+    "0x1806ce387: jz loc_1806CE398",
+    "0x1806ce389: mov edx, ebx",
+    "0x1806ce38b: mov rcx, rax",
+    "0x1806ce38e: add rsp, 20h",
+    "0x1806ce392: pop rbx",
+    "0x1806ce393: jmp sub_18013BA90",
+    "0x1806ce398: add rsp, 20h",
+    "0x1806ce39c: pop rbx",
+    "0x1806ce39d: retn"
+  ],
+  "limitations": [
+    "Provider version identifies the REA IDA adapter. IDA engine and upstream distribution versions are unknown unless separately observed; MCP serverInfo is reported independently.",
+    "Results describe the current IDA analysis database. Input identity does not prove an unmodified database; patches, annotations, analysis completeness, and database revision remain unknown.",
+    "Live results are never replayed from analysis snapshots. Target checks before and after a request do not provide an atomic lock against external GUI changes.",
+    "Caller cancellation drains the in-flight MCP request before cleanup; it does not prove that IDA engine work was interrupted.",
+    "Headless workers are released through the upstream database lifecycle. Abrupt termination of REA, its proxy, or the supervisor cannot prove worker cleanup; inspect upstream inventory after an interrupted process.",
+    "Complete function body ranges, typed references, unresolved indirect calls, referenced data, and basic blocks are unavailable in this adapter. Empty unsupported dossier facets are unknown, not observed absence."
+  ]
+}

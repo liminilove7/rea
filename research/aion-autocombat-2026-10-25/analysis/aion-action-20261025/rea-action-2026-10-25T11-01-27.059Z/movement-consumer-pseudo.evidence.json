@@ -1,0 +1,124 @@
+{
+  "ok": true,
+  "data": {
+    "evidence_id": "ev_5cf043d1079f0006e95cee2512af09648a66727ced8d4e377f0b411a9056f4ba",
+    "subject": {
+      "name": "D:\\RVE\\.codex\\local\\aion-tw-20261019\\samples\\Game.dll",
+      "digest": {
+        "sha256": "b3043f0eaf225b3dc7ba320ac7671cc5b28cefbd637135943dc9e67c114ccae7"
+      },
+      "format": "pe",
+      "architecture": "x86_64",
+      "local_path": "D:\\RVE\\.codex\\local\\aion-tw-20261019\\samples\\Game.dll"
+    },
+    "provider": {
+      "id": "ida",
+      "name": "IDA Pro MCP adapter",
+      "version": "1"
+    },
+    "predicate_type": "rea.analysis",
+    "operation": "procedure_pseudo_code",
+    "parameters": {
+      "procedure": "0x180120f10",
+      "document": null
+    },
+    "raw_result": {
+      "upstream": {
+        "name": "ida-pro-mcp",
+        "version": "1.16.0"
+      },
+      "metadata_before": {
+        "path": "D:\\RVE\\.codex\\local\\aion-tw-20261019\\samples\\Game.dll",
+        "module": "Game.dll",
+        "base": "0x180000000",
+        "size": "0x1c68000",
+        "md5": "ef869b4c616b354fa4f5c9facb813a53",
+        "sha256": "b3043f0eaf225b3dc7ba320ac7671cc5b28cefbd637135943dc9e67c114ccae7",
+        "crc32": "0x464e058d",
+        "filesize": "0x1c677e8"
+      },
+      "metadata_after": {
+        "path": "D:\\RVE\\.codex\\local\\aion-tw-20261019\\samples\\Game.dll",
+        "module": "Game.dll",
+        "base": "0x180000000",
+        "size": "0x1c68000",
+        "md5": "ef869b4c616b354fa4f5c9facb813a53",
+        "sha256": "b3043f0eaf225b3dc7ba320ac7671cc5b28cefbd637135943dc9e67c114ccae7",
+        "crc32": "0x464e058d",
+        "filesize": "0x1c677e8"
+      },
+      "observations": [
+        {
+          "tool": "get_function_by_address",
+          "arguments": {
+            "address": "0x180120f10"
+          },
+          "result": {
+            "address": "0x180120f10",
+            "name": "sub_180120F10",
+            "size": "0x36d"
+          }
+        },
+        {
+          "tool": "get_function_by_name",
+          "arguments": {
+            "name": "sub_180120F10"
+          },
+          "result": {
+            "address": "0x180120f10",
+            "name": "sub_180120F10",
+            "size": "0x36d"
+          }
+        },
+        {
+          "tool": "decompile_function",
+          "arguments": {
+            "address": "0x180120f10"
+          },
+          "result": "/* line: 0, address: 0x180120f10 */ void __fastcall sub_180120F10(__int64 a1, int a2)\n/* line: 1 */ {\n/* line: 2 */   int v4; // eax\n/* line: 3 */   __int64 v5; // rcx\n/* line: 4 */   unsigned int *v6; // rax\n/* line: 5 */   unsigned __int64 v7; // xmm1_8\n/* line: 6 */   float v8; // xmm2_4\n/* line: 7 */   __int16 v9; // bx\n/* line: 8 */   __int64 v10; // rdx\n/* line: 9 */   __int64 v11; // rcx\n/* line: 10 */   __int64 v12; // rax\n/* line: 11 */   __int64 *v13; // rax\n/* line: 12 */   __int64 v14; // rbx\n/* line: 13 */   __int64 v15; // rdx\n/* line: 14 */   __m128 v16; // xmm6\n/* line: 15 */   __m128 v17; // xmm7\n/* line: 16 */   float *v18; // rax\n/* line: 17 */   __int64 v19; // rcx\n/* line: 18 */   __int16 v20; // bx\n/* line: 19 */   _QWORD **v21; // rax\n/* line: 20 */   _QWORD *v22; // rcx\n/* line: 21 */   _QWORD *v23; // rbx\n/* line: 22 */   int v24; // eax\n/* line: 23 */   unsigned __int64 v25; // [rsp+30h] [rbp-48h] BYREF\n/* line: 24 */   float v26; // [rsp+38h] [rbp-40h]\n/* line: 25 */   float v27; // [rsp+48h] [rbp-30h]\n/* line: 26 */   unsigned int v28; // [rsp+80h] [rbp+8h] BYREF\n/* line: 27 */   unsigned int v29; // [rsp+84h] [rbp+Ch]\n/* line: 28 */ \n/* line: 29, address: 0x180120f25 */   if ( (unsigned int)sub_1808E1980(a1, *(unsigned int *)(a1 + 5776)) )\n/* line: 30 */   {\n/* line: 31, address: 0x180120f5d */     v4 = (*(__int64 (__fastcall **)(__int64))(*(_QWORD *)qword_18141FF00 + 8i64))(qword_18141FF00);\n/* line: 32, address: 0x180120f60 */     v5 = *(unsigned int *)(a1 + 5780);\n/* line: 33, address: 0x180120f68 */     if ( v4 )\n/* line: 34 */     {\n/* line: 35, address: 0x180120f8d */       if ( (_DWORD)v5 == 1 )\n/* line: 36 */       {\n/* line: 37, address: 0x180120f9d */         v6 = (unsigned int *)(*(__int64 (__fastcall **)(__int64))(*(_QWORD *)qword_18141F0D8 + 776i64))(qword_18141F0D8);\n/* line: 38, address: 0x180120fb2 */         v7 = _mm_unpacklo_ps((__m128)v6[18], (__m128)v6[19]).m128_u64[0];\n/* line: 39, address: 0x180120fb5 */         v26 = *((float *)v6 + 20);\n/* line: 40, address: 0x180120fbb */         *(float *)&v6 = v26;\n/* line: 41, address: 0x180120fbf */         *(_QWORD *)(a1 + 5856) = v7;\n/* line: 42, address: 0x180120fc7 */         *(_DWORD *)(a1 + 5864) = (_DWORD)v6;\n/* line: 43, address: 0x180120fcd */         *(_DWORD *)(a1 + 2868) = 0;\n/* line: 44, address: 0x180120fd3 */         *(_DWORD *)(a1 + 2900) = 0;\n/* line: 45, address: 0x180120fdf */         *(_DWORD *)(a1 + 3008) = sub_1819EDEA2();\n/* line: 46, address: 0x180120fe5 */         *(_QWORD *)(a1 + 2876) = 0i64;\n/* line: 47, address: 0x180120fec */         *(_DWORD *)(a1 + 2872) = 0;\n/* line: 48, address: 0x180120ff2 */         *(_QWORD *)(a1 + 2888) = 0i64;\n/* line: 49, address: 0x180120ff9 */         *(_DWORD *)(a1 + 2884) = 0;\n/* line: 50, address: 0x180120fff */         *(_DWORD *)(a1 + 2940) &= ~2u;\n/* line: 51, address: 0x180121006 */         *(_DWORD *)(a1 + 2896) = 0;\n/* line: 52, address: 0x18012104b */         v8 = sub_180B1DC3D();\n/* line: 53, address: 0x180121052 */         if ( *(float *)&dword_180DB59F4 > v8 )\n/* line: 54, address: 0x180121054 */           *(_DWORD *)(a1 + 2924) = 0;\n/* line: 55, address: 0x18012105a */         v5 = *(_QWORD *)(a1 + 8);\n/* line: 56, address: 0x180121061 */         if ( v5 )\n/* line: 57 */         {\n/* line: 58, address: 0x18012106a */           v9 = dword_181422648;\n/* line: 59, address: 0x18012107a */           if ( (*(unsigned __int16 (__fastcall **)(__int64))(*(_QWORD *)v5 + 704i64))(v5) == v9 )\n/* line: 60 */           {\n/* line: 61, address: 0x180121083 */             if ( (*(_BYTE *)(a1 + 2940) & 8) == 0 )\n/* line: 62, address: 0x180121085 */               sub_1808DF3F0();\n/* line: 63, address: 0x18012108a */             v11 = *(_QWORD *)(a1 + 8);\n/* line: 64, address: 0x18012108e */             LOBYTE(v10) = 1;\n/* line: 65, address: 0x180121090 */             *(_DWORD *)(a1 + 1892) = 0;\n/* line: 66, address: 0x180121099 */             v12 = (*(__int64 (__fastcall **)(__int64, __int64))(*(_QWORD *)v11 + 8i64))(v11, v10);\n/* line: 67, address: 0x1801210a0 */             *(_QWORD *)(a1 + 1896) = *(_QWORD *)v12;\n/* line: 68, address: 0x1801210ab */             *(_DWORD *)(a1 + 1904) = *(_DWORD *)(v12 + 8);\n/* line: 69, address: 0x1801210b1 */             v13 = *(__int64 **)(a1 + 7848);\n/* line: 70, address: 0x1801210b8 */             v5 = *v13;\n/* line: 71, address: 0x1801210bb */             *v13 = (__int64)v13;\n/* line: 72, address: 0x1801210c5 */             *(_QWORD *)(*(_QWORD *)(a1 + 7848) + 8i64) = *(_QWORD *)(a1 + 7848);\n/* line: 73, address: 0x1801210c9 */             *(_QWORD *)(a1 + 7856) = 0i64;\n/* line: 74, address: 0x1801210d7 */             if ( v5 != *(_QWORD *)(a1 + 7848) )\n/* line: 75 */             {\n/* line: 76, address: 0x1801210f7 */               do\n/* line: 77 */               {\n/* line: 78, address: 0x1801210e0 */                 v14 = *(_QWORD *)v5;\n/* line: 79, address: 0x1801210e8 */                 sub_180AE76BC(v5, 32i64);\n/* line: 80, address: 0x1801210ed */                 v5 = v14;\n/* line: 81 */               }\n/* line: 82, address: 0x1801210f7 */               while ( v14 != *(_QWORD *)(a1 + 7848) );\n/* line: 83 */             }\n/* line: 84 */           }\n/* line: 85 */         }\n/* line: 86, address: 0x1801210f9 */         *(_DWORD *)(a1 + 2940) &= ~8u;\n/* line: 87, address: 0x180121105 */         *(_DWORD *)(a1 + 5780) = 4;\n/* line: 88 */       }\n/* line: 89, address: 0x180121123 */       sub_180B36000(v5, &v28);\n/* line: 90, address: 0x18012113c */       v16 = (__m128)v29;\n/* line: 91, address: 0x180121145 */       v17 = _mm_xor_ps((__m128)v28, (__m128)(unsigned int)xmmword_180DB73B0);\n/* line: 92, address: 0x18012114a */       if ( a2 )\n/* line: 93 */       {\n/* line: 94, address: 0x18012114c */         v16 = _mm_xor_ps((__m128)v29, (__m128)(unsigned int)xmmword_180DB73B0);\n/* line: 95, address: 0x18012114f */         v17 = (__m128)v28;\n/* line: 96 */       }\n/* line: 97, address: 0x180121156 */       LOBYTE(v15) = 1;\n/* line: 98, address: 0x18012115b */       v18 = (float *)(*(__int64 (__fastcall **)(_QWORD, __int64))(**(_QWORD **)(a1 + 8) + 8i64))(\n/* line: 99 */                        *(_QWORD *)(a1 + 8),\n/* line: 100 */                        v15);\n/* line: 101, address: 0x180121181 */       v16.m128_f32[0] = (float)(v16.m128_f32[0] * *(float *)&dword_180DB62F4) + *v18;\n/* line: 102, address: 0x180121185 */       v17.m128_f32[0] = (float)(v17.m128_f32[0] * *(float *)&dword_180DB62F4) + v18[1];\n/* line: 103, address: 0x180121192 */       v27 = v18[2] + 0.0;\n/* line: 104, address: 0x1801211a2 */       v25 = _mm_unpacklo_ps(v16, v17).m128_u64[0];\n/* line: 105, address: 0x1801211a8 */       v26 = v27;\n/* line: 106, address: 0x1801211ac */       sub_1808898F0(a1, 1i64, &v25, 0i64);\n/* line: 107, address: 0x1801211b1 */       v19 = *(_QWORD *)(a1 + 8);\n/* line: 108, address: 0x1801211c2 */       if ( v19 )\n/* line: 109 */       {\n/* line: 110, address: 0x1801211c7 */         v20 = dword_181422648;\n/* line: 111, address: 0x1801211d7 */         if ( (*(unsigned __int16 (__fastcall **)(__int64))(*(_QWORD *)v19 + 704i64))(v19) == v20 )\n/* line: 112 */         {\n/* line: 113, address: 0x1801211d9 */           v21 = *(_QWORD ***)(a1 + 7848);\n/* line: 114, address: 0x1801211e0 */           v22 = *v21;\n/* line: 115, address: 0x1801211e3 */           *v21 = v21;\n/* line: 116, address: 0x1801211ed */           *(_QWORD *)(*(_QWORD *)(a1 + 7848) + 8i64) = *(_QWORD *)(a1 + 7848);\n/* line: 117, address: 0x1801211f1 */           *(_QWORD *)(a1 + 7856) = 0i64;\n/* line: 118, address: 0x1801211ff */           if ( v22 != *(_QWORD **)(a1 + 7848) )\n/* line: 119 */           {\n/* line: 120, address: 0x180121218 */             do\n/* line: 121 */             {\n/* line: 122, address: 0x180121201 */               v23 = (_QWORD *)*v22;\n/* line: 123, address: 0x180121209 */               sub_180AE76BC(v22, 32i64);\n/* line: 124, address: 0x18012120e */               v22 = v23;\n/* line: 125 */             }\n/* line: 126, address: 0x180121218 */             while ( v23 != *(_QWORD **)(a1 + 7848) );\n/* line: 127 */           }\n/* line: 128 */         }\n/* line: 129 */       }\n/* line: 130, address: 0x18012121a */       *(_DWORD *)(a1 + 2940) &= ~8u;\n/* line: 131 */     }\n/* line: 132 */     else\n/* line: 133 */     {\n/* line: 134, address: 0x180121242 */       if ( (_DWORD)v5 == 4 )\n/* line: 135, address: 0x180121244 */         *(_DWORD *)(a1 + 5780) = 1;\n/* line: 136, address: 0x180121251 */       if ( (unsigned __int8)sub_180890DA0(a1) )\n/* line: 137 */       {\n/* line: 138, address: 0x18012125c */         v24 = 4;\n/* line: 139, address: 0x180121266 */         if ( a2 )\n/* line: 140, address: 0x180121266 */           v24 = 8;\n/* line: 141, address: 0x180121269 */         LODWORD(qword_1814166E8) = v24 | qword_1814166E8;\n/* line: 142 */       }\n/* line: 143 */     }\n/* line: 144 */   }\n/* line: 145, address: 0x180120f31 */   else if ( !(unsigned int)sub_180139B80(a1) )\n/* line: 146 */   {\n/* line: 147, address: 0x180120f4e */     sub_18015CE80(a1);\n/* line: 148 */   }\n/* line: 149 */ }"
+        }
+      ]
+    },
+    "normalized_result": "/* line: 0, address: 0x180120f10 */ void __fastcall sub_180120F10(__int64 a1, int a2)\n/* line: 1 */ {\n/* line: 2 */   int v4; // eax\n/* line: 3 */   __int64 v5; // rcx\n/* line: 4 */   unsigned int *v6; // rax\n/* line: 5 */   unsigned __int64 v7; // xmm1_8\n/* line: 6 */   float v8; // xmm2_4\n/* line: 7 */   __int16 v9; // bx\n/* line: 8 */   __int64 v10; // rdx\n/* line: 9 */   __int64 v11; // rcx\n/* line: 10 */   __int64 v12; // rax\n/* line: 11 */   __int64 *v13; // rax\n/* line: 12 */   __int64 v14; // rbx\n/* line: 13 */   __int64 v15; // rdx\n/* line: 14 */   __m128 v16; // xmm6\n/* line: 15 */   __m128 v17; // xmm7\n/* line: 16 */   float *v18; // rax\n/* line: 17 */   __int64 v19; // rcx\n/* line: 18 */   __int16 v20; // bx\n/* line: 19 */   _QWORD **v21; // rax\n/* line: 20 */   _QWORD *v22; // rcx\n/* line: 21 */   _QWORD *v23; // rbx\n/* line: 22 */   int v24; // eax\n/* line: 23 */   unsigned __int64 v25; // [rsp+30h] [rbp-48h] BYREF\n/* line: 24 */   float v26; // [rsp+38h] [rbp-40h]\n/* line: 25 */   float v27; // [rsp+48h] [rbp-30h]\n/* line: 26 */   unsigned int v28; // [rsp+80h] [rbp+8h] BYREF\n/* line: 27 */   unsigned int v29; // [rsp+84h] [rbp+Ch]\n/* line: 28 */ \n/* line: 29, address: 0x180120f25 */   if ( (unsigned int)sub_1808E1980(a1, *(unsigned int *)(a1 + 5776)) )\n/* line: 30 */   {\n/* line: 31, address: 0x180120f5d */     v4 = (*(__int64 (__fastcall **)(__int64))(*(_QWORD *)qword_18141FF00 + 8i64))(qword_18141FF00);\n/* line: 32, address: 0x180120f60 */     v5 = *(unsigned int *)(a1 + 5780);\n/* line: 33, address: 0x180120f68 */     if ( v4 )\n/* line: 34 */     {\n/* line: 35, address: 0x180120f8d */       if ( (_DWORD)v5 == 1 )\n/* line: 36 */       {\n/* line: 37, address: 0x180120f9d */         v6 = (unsigned int *)(*(__int64 (__fastcall **)(__int64))(*(_QWORD *)qword_18141F0D8 + 776i64))(qword_18141F0D8);\n/* line: 38, address: 0x180120fb2 */         v7 = _mm_unpacklo_ps((__m128)v6[18], (__m128)v6[19]).m128_u64[0];\n/* line: 39, address: 0x180120fb5 */         v26 = *((float *)v6 + 20);\n/* line: 40, address: 0x180120fbb */         *(float *)&v6 = v26;\n/* line: 41, address: 0x180120fbf */         *(_QWORD *)(a1 + 5856) = v7;\n/* line: 42, address: 0x180120fc7 */         *(_DWORD *)(a1 + 5864) = (_DWORD)v6;\n/* line: 43, address: 0x180120fcd */         *(_DWORD *)(a1 + 2868) = 0;\n/* line: 44, address: 0x180120fd3 */         *(_DWORD *)(a1 + 2900) = 0;\n/* line: 45, address: 0x180120fdf */         *(_DWORD *)(a1 + 3008) = sub_1819EDEA2();\n/* line: 46, address: 0x180120fe5 */         *(_QWORD *)(a1 + 2876) = 0i64;\n/* line: 47, address: 0x180120fec */         *(_DWORD *)(a1 + 2872) = 0;\n/* line: 48, address: 0x180120ff2 */         *(_QWORD *)(a1 + 2888) = 0i64;\n/* line: 49, address: 0x180120ff9 */         *(_DWORD *)(a1 + 2884) = 0;\n/* line: 50, address: 0x180120fff */         *(_DWORD *)(a1 + 2940) &= ~2u;\n/* line: 51, address: 0x180121006 */         *(_DWORD *)(a1 + 2896) = 0;\n/* line: 52, address: 0x18012104b */         v8 = sub_180B1DC3D();\n/* line: 53, address: 0x180121052 */         if ( *(float *)&dword_180DB59F4 > v8 )\n/* line: 54, address: 0x180121054 */           *(_DWORD *)(a1 + 2924) = 0;\n/* line: 55, address: 0x18012105a */         v5 = *(_QWORD *)(a1 + 8);\n/* line: 56, address: 0x180121061 */         if ( v5 )\n/* line: 57 */         {\n/* line: 58, address: 0x18012106a */           v9 = dword_181422648;\n/* line: 59, address: 0x18012107a */           if ( (*(unsigned __int16 (__fastcall **)(__int64))(*(_QWORD *)v5 + 704i64))(v5) == v9 )\n/* line: 60 */           {\n/* line: 61, address: 0x180121083 */             if ( (*(_BYTE *)(a1 + 2940) & 8) == 0 )\n/* line: 62, address: 0x180121085 */               sub_1808DF3F0();\n/* line: 63, address: 0x18012108a */             v11 = *(_QWORD *)(a1 + 8);\n/* line: 64, address: 0x18012108e */             LOBYTE(v10) = 1;\n/* line: 65, address: 0x180121090 */             *(_DWORD *)(a1 + 1892) = 0;\n/* line: 66, address: 0x180121099 */             v12 = (*(__int64 (__fastcall **)(__int64, __int64))(*(_QWORD *)v11 + 8i64))(v11, v10);\n/* line: 67, address: 0x1801210a0 */             *(_QWORD *)(a1 + 1896) = *(_QWORD *)v12;\n/* line: 68, address: 0x1801210ab */             *(_DWORD *)(a1 + 1904) = *(_DWORD *)(v12 + 8);\n/* line: 69, address: 0x1801210b1 */             v13 = *(__int64 **)(a1 + 7848);\n/* line: 70, address: 0x1801210b8 */             v5 = *v13;\n/* line: 71, address: 0x1801210bb */             *v13 = (__int64)v13;\n/* line: 72, address: 0x1801210c5 */             *(_QWORD *)(*(_QWORD *)(a1 + 7848) + 8i64) = *(_QWORD *)(a1 + 7848);\n/* line: 73, address: 0x1801210c9 */             *(_QWORD *)(a1 + 7856) = 0i64;\n/* line: 74, address: 0x1801210d7 */             if ( v5 != *(_QWORD *)(a1 + 7848) )\n/* line: 75 */             {\n/* line: 76, address: 0x1801210f7 */               do\n/* line: 77 */               {\n/* line: 78, address: 0x1801210e0 */                 v14 = *(_QWORD *)v5;\n/* line: 79, address: 0x1801210e8 */                 sub_180AE76BC(v5, 32i64);\n/* line: 80, address: 0x1801210ed */                 v5 = v14;\n/* line: 81 */               }\n/* line: 82, address: 0x1801210f7 */               while ( v14 != *(_QWORD *)(a1 + 7848) );\n/* line: 83 */             }\n/* line: 84 */           }\n/* line: 85 */         }\n/* line: 86, address: 0x1801210f9 */         *(_DWORD *)(a1 + 2940) &= ~8u;\n/* line: 87, address: 0x180121105 */         *(_DWORD *)(a1 + 5780) = 4;\n/* line: 88 */       }\n/* line: 89, address: 0x180121123 */       sub_180B36000(v5, &v28);\n/* line: 90, address: 0x18012113c */       v16 = (__m128)v29;\n/* line: 91, address: 0x180121145 */       v17 = _mm_xor_ps((__m128)v28, (__m128)(unsigned int)xmmword_180DB73B0);\n/* line: 92, address: 0x18012114a */       if ( a2 )\n/* line: 93 */       {\n/* line: 94, address: 0x18012114c */         v16 = _mm_xor_ps((__m128)v29, (__m128)(unsigned int)xmmword_180DB73B0);\n/* line: 95, address: 0x18012114f */         v17 = (__m128)v28;\n/* line: 96 */       }\n/* line: 97, address: 0x180121156 */       LOBYTE(v15) = 1;\n/* line: 98, address: 0x18012115b */       v18 = (float *)(*(__int64 (__fastcall **)(_QWORD, __int64))(**(_QWORD **)(a1 + 8) + 8i64))(\n/* line: 99 */                        *(_QWORD *)(a1 + 8),\n/* line: 100 */                        v15);\n/* line: 101, address: 0x180121181 */       v16.m128_f32[0] = (float)(v16.m128_f32[0] * *(float *)&dword_180DB62F4) + *v18;\n/* line: 102, address: 0x180121185 */       v17.m128_f32[0] = (float)(v17.m128_f32[0] * *(float *)&dword_180DB62F4) + v18[1];\n/* line: 103, address: 0x180121192 */       v27 = v18[2] + 0.0;\n/* line: 104, address: 0x1801211a2 */       v25 = _mm_unpacklo_ps(v16, v17).m128_u64[0];\n/* line: 105, address: 0x1801211a8 */       v26 = v27;\n/* line: 106, address: 0x1801211ac */       sub_1808898F0(a1, 1i64, &v25, 0i64);\n/* line: 107, address: 0x1801211b1 */       v19 = *(_QWORD *)(a1 + 8);\n/* line: 108, address: 0x1801211c2 */       if ( v19 )\n/* line: 109 */       {\n/* line: 110, address: 0x1801211c7 */         v20 = dword_181422648;\n/* line: 111, address: 0x1801211d7 */         if ( (*(unsigned __int16 (__fastcall **)(__int64))(*(_QWORD *)v19 + 704i64))(v19) == v20 )\n/* line: 112 */         {\n/* line: 113, address: 0x1801211d9 */           v21 = *(_QWORD ***)(a1 + 7848);\n/* line: 114, address: 0x1801211e0 */           v22 = *v21;\n/* line: 115, address: 0x1801211e3 */           *v21 = v21;\n/* line: 116, address: 0x1801211ed */           *(_QWORD *)(*(_QWORD *)(a1 + 7848) + 8i64) = *(_QWORD *)(a1 + 7848);\n/* line: 117, address: 0x1801211f1 */           *(_QWORD *)(a1 + 7856) = 0i64;\n/* line: 118, address: 0x1801211ff */           if ( v22 != *(_QWORD **)(a1 + 7848) )\n/* line: 119 */           {\n/* line: 120, address: 0x180121218 */             do\n/* line: 121 */             {\n/* line: 122, address: 0x180121201 */               v23 = (_QWORD *)*v22;\n/* line: 123, address: 0x180121209 */               sub_180AE76BC(v22, 32i64);\n/* line: 124, address: 0x18012120e */               v22 = v23;\n/* line: 125 */             }\n/* line: 126, address: 0x180121218 */             while ( v23 != *(_QWORD **)(a1 + 7848) );\n/* line: 127 */           }\n/* line: 128 */         }\n/* line: 129 */       }\n/* line: 130, address: 0x18012121a */       *(_DWORD *)(a1 + 2940) &= ~8u;\n/* line: 131 */     }\n/* line: 132 */     else\n/* line: 133 */     {\n/* line: 134, address: 0x180121242 */       if ( (_DWORD)v5 == 4 )\n/* line: 135, address: 0x180121244 */         *(_DWORD *)(a1 + 5780) = 1;\n/* line: 136, address: 0x180121251 */       if ( (unsigned __int8)sub_180890DA0(a1) )\n/* line: 137 */       {\n/* line: 138, address: 0x18012125c */         v24 = 4;\n/* line: 139, address: 0x180121266 */         if ( a2 )\n/* line: 140, address: 0x180121266 */           v24 = 8;\n/* line: 141, address: 0x180121269 */         LODWORD(qword_1814166E8) = v24 | qword_1814166E8;\n/* line: 142 */       }\n/* line: 143 */     }\n/* line: 144 */   }\n/* line: 145, address: 0x180120f31 */   else if ( !(unsigned int)sub_180139B80(a1) )\n/* line: 146 */   {\n/* line: 147, address: 0x180120f4e */     sub_18015CE80(a1);\n/* line: 148 */   }\n/* line: 149 */ }",
+    "confidence": "observed",
+    "authority": "shipped-artifact",
+    "environment": null,
+    "limitations": [
+      "Provider version identifies the REA IDA adapter. IDA engine and upstream distribution versions are unknown unless separately observed; MCP serverInfo is reported independently.",
+      "Results describe the current IDA analysis database. Input identity does not prove an unmodified database; patches, annotations, analysis completeness, and database revision remain unknown.",
+      "Live results are never replayed from analysis snapshots. Target checks before and after a request do not provide an atomic lock against external GUI changes.",
+      "Caller cancellation drains the in-flight MCP request before cleanup; it does not prove that IDA engine work was interrupted.",
+      "Headless workers are released through the upstream database lifecycle. Abrupt termination of REA, its proxy, or the supervisor cannot prove worker cleanup; inspect upstream inventory after an interrupted process.",
+      "Complete function body ranges, typed references, unresolved indirect calls, referenced data, and basic blocks are unavailable in this adapter. Empty unsupported dossier facets are unknown, not observed absence."
+    ],
+    "locations": [
+      {
+        "kind": "artifact-path",
+        "path": "D:\\RVE\\.codex\\local\\aion-tw-20261019\\samples\\Game.dll"
+      },
+      {
+        "kind": "address",
+        "address": "0x180120f10"
+      }
+    ],
+    "evidence_links": [],
+    "analysis_profile": {
+      "provider": {
+        "id": "ida",
+        "name": "IDA Pro MCP adapter",
+        "version": "1"
+      },
+      "parameters": {
+        "version_scope": "rea-ida-adapter",
+        "engine_version": null,
+        "upstream_distribution_version": null,
+        "mode": "attached",
+        "compatibility_profile": "legacy-1.4",
+        "database_revision": null,
+        "cache_policy": "live",
+        "registration_digest": "56a9427a5b935644f09eb485fe68aab2e6df087b6b5ed22f504aca5017461df8"
+      },
+      "digest": "effaee1ad43404c7c6f03637c23123c98502dfd422e7d2a2fb5b5bbb003db2e6"
+    }
+  }
+}
