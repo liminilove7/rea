@@ -1,46 +1,110 @@
-import {
-  runDirectAnalysis as executeDirectAnalysis,
-  runProviderAnalysis as executeProviderAnalysis,
-  runManagedProviderExecution as executeManagedProvider,
-} from "../application/DirectAnalysis.js";
-import {
-  runCapabilityStatus as executeCapabilityStatus,
-  runProviderStatus as executeProviderStatus,
-} from "../application/DirectAnalysisStatus.js";
+import { snapshotEnvironment } from "../process/snapshotEnvironment.js";
+import { HOST_PLATFORM } from "../platform/HostPlatform.js";
+import { parseConfig } from "../config/parseConfig.js";
 import type { DirectAnalysisDependencies } from "../application/DirectAnalysisDependencies.js";
-import { createBinarySession, createManagedBinarySession } from "./binary.js";
 
-const dependencies: DirectAnalysisDependencies = {
-  createBinarySession,
-  createManagedBinarySession,
+type DirectAnalysisRuntime = typeof import("../application/DirectAnalysis.js");
+type DirectAnalysisStatusRuntime =
+  typeof import("../application/DirectAnalysisStatus.js");
+
+type BoundOperation<Operation> = Operation extends (
+  ...args: infer Arguments
+) => infer Result
+  ? (
+      ...args: Arguments extends [unknown, ...infer BoundArguments]
+        ? BoundArguments
+        : never
+    ) => Result
+  : never;
+
+const createManagedBinarySession = async () => {
+  const binary = await import("./binary.js");
+  return binary.createManagedBinarySession();
 };
 
-/** Run one isolated binary operation through the production session factory. */
-export const runDirectAnalysis = executeDirectAnalysis.bind(
-  undefined,
-  dependencies,
-);
+/** Bind one-shot analysis and status commands to one caller-selected environment. */
+export const createDirectAnalysis = (
+  selectedEnvironment: Readonly<Record<string, string | undefined>>,
+) => {
+  const environment = snapshotEnvironment(
+    selectedEnvironment,
+    HOST_PLATFORM.platform,
+  );
+  const artifactPathInspection = async () =>
+    (await import("./artifactSession.js")).createArtifactPathInspection(
+      environment,
+    );
+  const dependencies: DirectAnalysisDependencies = {
+    readConfiguration: () => parseConfig(environment),
+    createBinarySession: async (config, logger) => {
+      const { createBinarySession } = await import("./binary.js");
+      return createBinarySession(config, logger, environment);
+    },
+    createManagedBinarySession,
+    createNativeDispatchBinarySession: async (config, logger) => {
+      const { createNativeDispatchBinarySession } = await import("./binary.js");
+      return createNativeDispatchBinarySession(config, logger, environment);
+    },
+    createNativeBinarySession: async () => {
+      const { createNativeBinarySession } = await import("./binary.js");
+      return createNativeBinarySession(environment);
+    },
+    createArtifactBinarySession: async () =>
+      (await artifactPathInspection()).createArtifactBinarySession(),
+    inspectArtifactDirectory: async (...args) =>
+      (await artifactPathInspection()).inspectArtifactDirectory(...args),
+  };
+  return bindDirectAnalysis(dependencies);
+};
 
-/** Run one isolated native, artifact or managed operation. */
-export const runProviderAnalysis = executeProviderAnalysis.bind(
-  undefined,
-  dependencies,
-);
+/** Bind one-shot analysis and status commands to the given session owners. */
+export const bindDirectAnalysis = (
+  dependencies: DirectAnalysisDependencies,
+) => {
+  const runDirectAnalysis: BoundOperation<
+    DirectAnalysisRuntime["runDirectAnalysis"]
+  > = async (...args) => {
+    const { runDirectAnalysis } =
+      await import("../application/DirectAnalysis.js");
+    return runDirectAnalysis(dependencies, ...args);
+  };
+  const runProviderAnalysis: BoundOperation<
+    DirectAnalysisRuntime["runProviderAnalysis"]
+  > = async (...args) => {
+    const { runProviderAnalysis } =
+      await import("../application/DirectAnalysis.js");
+    return runProviderAnalysis(dependencies, ...args);
+  };
+  const runManagedProviderEvidence: BoundOperation<
+    DirectAnalysisRuntime["runManagedProviderEvidence"]
+  > = async (...args) => {
+    const { runManagedProviderEvidence } =
+      await import("../application/DirectAnalysis.js");
+    return runManagedProviderEvidence(dependencies, ...args);
+  };
+  const runSessionStatus: BoundOperation<
+    DirectAnalysisStatusRuntime["runSessionStatus"]
+  > = async (...args) => {
+    const { runSessionStatus } =
+      await import("../application/DirectAnalysisStatus.js");
+    return runSessionStatus(dependencies, ...args);
+  };
+  return {
+    runDirectAnalysis,
+    runProviderAnalysis,
+    runManagedProviderEvidence,
+    runSessionStatus,
+  };
+};
 
-/** Execute managed metadata without constructing native provider candidates. */
-export const runManagedProviderExecution = executeManagedProvider.bind(
-  undefined,
-  dependencies,
-);
+/** Bound operations used by CLI command registration. */
+export type DirectAnalysis = ReturnType<typeof bindDirectAnalysis>;
 
-/** Report production provider candidates without opening a target. */
-export const runProviderStatus = executeProviderStatus.bind(
-  undefined,
-  dependencies,
-);
-
-/** Report production session operations without opening a target. */
-export const runCapabilityStatus = executeCapabilityStatus.bind(
-  undefined,
-  dependencies,
-);
+/** Execute managed metadata without configuration or native provider candidates. */
+export const runManagedProviderExecution: BoundOperation<
+  DirectAnalysisRuntime["runManagedProviderExecution"]
+> = async (...args) => {
+  const { runManagedProviderExecution } =
+    await import("../application/DirectAnalysis.js");
+  return runManagedProviderExecution({ createManagedBinarySession }, ...args);
+};

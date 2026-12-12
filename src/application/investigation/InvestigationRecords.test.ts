@@ -1,3 +1,5 @@
+import { fileIdentity } from "../../../tests/fixtures/evidenceSubject.js";
+import { unknownTarget } from "../../domain/targetIdentity.js";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -24,7 +26,7 @@ const unknownInput = (question: string) =>
     recommended_probes: [],
     relationships: [],
   });
-const evidence = createEvidence(undefined, provider, {
+const evidence = createEvidence(unknownTarget("not-observed"), provider, {
   operation: "inspect-fixture",
   parameters: {},
   result: true,
@@ -61,7 +63,10 @@ describe("investigation record ownership", () => {
       value: {
         scope_digest: target.sha256,
         mutation_evidence_ids: [
-          unknownMutationEvidence(target, input).evidence_id,
+          unknownMutationEvidence(target, {
+            operation: "record_unknown",
+            input,
+          }).evidence_id,
         ],
       },
     });
@@ -71,24 +76,36 @@ describe("investigation record ownership", () => {
       value: {
         scope_digest: null,
         mutation_evidence_ids: [
-          unknownMutationEvidence(undefined, input).evidence_id,
+          unknownMutationEvidence(undefined, {
+            operation: "record_unknown",
+            input,
+          }).evidence_id,
         ],
       },
     });
     const mutation = records.evidenceById(
-      unknownMutationEvidence(undefined, input).evidence_id,
+      unknownMutationEvidence(undefined, { operation: "record_unknown", input })
+        .evidence_id,
     );
-    expect(mutation?.subject).toBeNull();
+    expect(mutation?.subject.identity.kind).toBe("unknown");
+    expect(mutation?.parameters).toEqual(input);
     expect(records.listUnknowns()).toHaveLength(2);
   });
 
   it("rolls back Evidence when the linked Unknown fails validation", () => {
     const records = new InvestigationRecords();
+    const missingId = `ev_${"f".repeat(64)}`;
     const invalid = {
       ...unknownInput("Is the missing Evidence present?"),
-      supporting_evidence_ids: [`ev_${"f".repeat(64)}`],
+      supporting_evidence_ids: [missingId],
     };
-    expect(records.recordEvidenceWithUnknown(evidence, invalid).ok).toBe(false);
+    const refused = records.recordEvidenceWithUnknown(evidence, invalid);
+    if (refused.ok) throw new Error("Expected invalid Unknown references");
+    expect(refused.error).toMatchObject({
+      _tag: "UnknownRegistryError",
+      constraint: { kind: "missing_evidence", evidence_id: missingId },
+    });
+    expect(refused.error.partialObservation).toBeUndefined();
     expect(records.hasEvidence(evidence.evidence_id)).toBe(false);
     expect(records.exportEvidenceBundle()).toEqual(createEvidenceBundle([]));
   });
@@ -121,44 +138,110 @@ describe("investigation record ownership", () => {
     });
     const bundle = records.exportEvidenceBundle();
     expect(
-      bundle.records.find(({ operation }) => operation === "update_unknown")
-        ?.subject?.digest.sha256,
+      fileIdentity(
+        bundle.records.find(({ operation }) => operation === "update_unknown")
+          ?.subject,
+      ).sha256,
     ).toBe(target.sha256);
+    expect(
+      bundle.records.find(({ operation }) => operation === "update_unknown")
+        ?.parameters,
+    ).toEqual(input);
     expect(records.updateUnknown(input, target).ok).toBe(false);
     expect(records.exportEvidenceBundle()).toEqual(bundle);
   });
+});
 
-  it("reports Unknown-only bundle changes and clears the single record owner", () => {
-    const source = new InvestigationRecords();
-    expect(
-      source.recordUnknown(
-        unknownInput("Can imported Unknowns notify observers?"),
-      ).ok,
-    ).toBe(true);
-    const bundle = source.exportEvidenceBundle();
+it("retains complete mutation intent and distinguishes independent update requests", () => {
+  const source = new InvestigationRecords();
+  expect(source.recordEvidence(evidence).ok).toBe(true);
+  const input = {
+    ...unknownInput("Which replay establishes the answer?"),
+    supporting_evidence_ids: [evidence.evidence_id],
+    required_environment: {
+      id: "fixture",
+      platform: "linux",
+      architecture: "x86_64",
+      isolation: "process" as const,
+    },
+    recommended_probes: [
+      { operation: "inspect_native_api", rationale: "Replay" },
+    ],
+  };
+  const created = source.recordUnknown(input);
+  if (!created.ok) throw created.error;
+  const base = source.exportEvidenceBundle();
+  const creation = base.records.find(
+    ({ operation }) => operation === "record_unknown",
+  );
+  expect(creation?.parameters).toEqual(input);
+  expect(creation?.evidence_links).toEqual([evidence.evidence_id]);
+
+  const { question: _question, domain: _domain, ...details } = input;
+  const mutations = (["high", "low"] as const).map((severity) => {
     const records = new InvestigationRecords();
-    expect(
-      records.mergeEvidenceBundle(createEvidenceBundle(bundle.records)).ok,
-    ).toBe(true);
-    expect(records.mergeEvidenceBundle(bundle)).toEqual({
-      ok: true,
-      value: {
-        recordsAdded: 0,
-        unknownsAdded: 1,
-        changed: true,
-        metadataChanged: false,
+    expect(records.mergeEvidenceBundle(base).ok).toBe(true);
+    const command = updateUnknownInputSchema.parse({
+      ...details,
+      unknown_id: created.value.unknown_id,
+      expected_revision: 1,
+      status: "resolved",
+      severity,
+      resolution: {
+        disposition: "withdrawn",
+        rationale: "Caller withdrew this question",
+        evidence_ids: [evidence.evidence_id],
       },
     });
-    expect(records.mergeEvidenceBundle(bundle)).toEqual({
-      ok: true,
-      value: {
-        recordsAdded: 0,
-        unknownsAdded: 0,
-        changed: false,
-        metadataChanged: false,
-      },
-    });
-    records.clear();
-    expect(records.exportEvidenceBundle()).toEqual(createEvidenceBundle([]));
+    const updated = records.updateUnknown(command);
+    if (!updated.ok) throw updated.error;
+    const mutation = records
+      .exportEvidenceBundle()
+      .records.find(({ operation }) => operation === "update_unknown");
+    expect(mutation?.parameters).toEqual(command);
+    expect(mutation?.evidence_links).toEqual([evidence.evidence_id]);
+    expect(updated.value.mutation_evidence_ids).toContain(
+      mutation?.evidence_id,
+    );
+    return mutation;
   });
+  expect(mutations[0]?.evidence_id).not.toBe(mutations[1]?.evidence_id);
+});
+
+it("rejects changed creation intent after the original unknown was updated", () => {
+  const records = new InvestigationRecords();
+  const input = unknownInput("Which observation explains this result?");
+  const created = records.recordEvidenceWithUnknown(evidence, input);
+  if (!created.ok) throw created.error;
+  if (created.value === null) throw new Error("Expected a new unknown");
+  const { question: _question, domain: _domain, ...details } = input;
+  const updated = records.updateUnknown({
+    ...details,
+    unknown_id: created.value.unknown_id,
+    expected_revision: 1,
+    status: "investigating",
+    severity: "high",
+    resolution: null,
+  });
+  if (!updated.ok) throw updated.error;
+  const retained = records.exportEvidenceBundle();
+  const addition = createEvidence(unknownTarget("not-observed"), provider, {
+    operation: "another-derived-result",
+    parameters: {},
+    result: true,
+    confidence: "derived",
+    authority: "analyst-inference",
+  });
+  for (const result of [evidence, addition]) {
+    expect(
+      records.recordEvidenceWithUnknown(result, {
+        ...input,
+        severity: "high",
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: { _tag: "UnknownRegistryError", reason: "already-exists" },
+    });
+    expect(records.exportEvidenceBundle()).toEqual(retained);
+  }
 });

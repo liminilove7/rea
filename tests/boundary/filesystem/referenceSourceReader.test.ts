@@ -1,11 +1,49 @@
-import { mkdir, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { createHash } from "node:crypto";
+import { lstat, mkdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 
-import { readReferenceSource } from "../../../src/reference/ReferenceSourceReader.js";
+import { readStableSymlinkTarget } from "../../../src/reference/ReferenceSourceReaderEntries.js";
+import { readReferenceSource } from "../../support/referenceSourceResourceScope.js";
+
+it.each(["rejected", "returned"] as const)(
+  "retains a symlink's physical failure when cancellation accompanies its %s outcome",
+  async (outcome) => {
+    const root = await createTestTempDirectory("rea-reference-link-failure-");
+    const link = join(root, "alias");
+    await symlink("target", link);
+    const expected = await lstat(link, { bigint: true });
+    const controller = new AbortController();
+    const physical = Object.assign(new Error("authored link EIO"), {
+      code: "EIO",
+    });
+    const result = await readStableSymlinkTarget(
+      link,
+      "alias",
+      expected,
+      controller.signal,
+      async () => {
+        controller.abort("during link failure");
+        if (outcome === "rejected") throw physical;
+        return {
+          status: "failed",
+          kind: "symlink",
+          path: "alias",
+          code: "io",
+          message: "authored link EIO",
+        };
+      },
+    );
+    expect(result).toMatchObject({
+      status: "failed",
+      kind: "symlink",
+      path: "alias",
+      code: "io",
+    });
+  },
+);
 
 describe("readReferenceSource entries", () => {
   it("returns explicit entries in canonical code-point path order", async () => {
@@ -84,15 +122,46 @@ describe("readReferenceSource entries", () => {
       },
     ]);
     expect(result.value.bytesRead).toBe(5);
-    expect(JSON.stringify(result.value.entries)).toContain(
-      join(outside, "secret"),
-    );
   });
 
-  it("reads a source file larger than the former 16 MiB ceiling", async () => {
+  it("marks a symlink changed when its path is replaced during target observation", async () => {
+    const root = await createTestTempDirectory("rea-reference-symlink-race-");
+    const link = join(root, "source-link");
+    await symlink("original-target", link);
+    const expected = await lstat(link, { bigint: true });
+
+    const result = await readStableSymlinkTarget(
+      link,
+      "source-link",
+      expected,
+      undefined,
+      async () => {
+        await unlink(link);
+        await symlink("replacement-target", link);
+        return {
+          status: "read",
+          kind: "symlink",
+          path: "source-link",
+          target: "original-target",
+          targetState: "missing",
+        };
+      },
+    );
+
+    expect(result).toEqual({
+      status: "failed",
+      kind: "symlink",
+      path: "source-link",
+      code: "changed",
+      message: "Symbolic link changed while its target was read",
+    });
+  });
+
+  it("reads a source file above 16 MiB", async () => {
     const root = await createTestTempDirectory("rea-reference-large-");
     const size = 16 * 1024 * 1024 + 1;
-    await writeFile(join(root, "large.bin"), Buffer.alloc(size, 0x61));
+    const bytes = Buffer.alloc(size, 0x61);
+    await writeFile(join(root, "large.bin"), bytes);
 
     const result = await readReferenceSource(root);
 
@@ -106,9 +175,18 @@ describe("readReferenceSource entries", () => {
         size,
       }),
     );
+    const entry = result.value.entries.find(
+      (entry) => entry.path === "large.bin",
+    );
+    if (entry?.status !== "read" || entry.kind !== "file")
+      throw new Error("Expected captured file bytes");
+    expect(entry.bytes.byteLength).toBe(size);
+    expect(createHash("sha256").update(entry.bytes).digest("hex")).toBe(
+      createHash("sha256").update(bytes).digest("hex"),
+    );
   });
 
-  it("traverses source directories deeper than the former depth ceiling", async () => {
+  it("traverses a source directory 40 levels deep", async () => {
     const root = await createTestTempDirectory("rea-reference-deep-");
     const segments = Array.from({ length: 40 }, (_, index) => `d${index}`);
     const directory = join(root, ...segments);
@@ -127,22 +205,28 @@ describe("readReferenceSource entries", () => {
 });
 
 describe("readReferenceSource failures and exclusions", () => {
-  it("applies exclusions to normalized paths before reading entries", async () => {
+  it("applies exclusions to normalized paths after no-follow type inspection", async () => {
     const root = await createTestTempDirectory("rea-reference-");
     await mkdir(join(root, "ignored"));
     await writeFile(join(root, "ignored", "secret"), "secret");
     await writeFile(join(root, "kept"), "kept");
-    const checked: string[] = [];
+    const checked: Array<[string, string]> = [];
 
     const result = await readReferenceSource(root, {
-      shouldExclude: (path) => {
-        checked.push(path);
+      shouldExclude: (path, kind) => {
+        checked.push([path, kind]);
         return path === "ignored";
       },
     });
 
     if (!result.ok) throw result.error;
-    expect(checked).toEqual(["ignored", "kept"]);
+    expect(checked).toHaveLength(2);
+    expect(checked).toEqual(
+      expect.arrayContaining([
+        ["ignored", "directory"],
+        ["kept", "file"],
+      ]),
+    );
     expect(result.value.entries.map(({ path }) => path)).toEqual(["kept"]);
   });
 
@@ -155,26 +239,35 @@ describe("readReferenceSource failures and exclusions", () => {
       },
     });
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       ok: false,
       error: {
         tag: "reference-source-reader",
         code: "io",
         message: "Reference source exclusion check failed",
+        partial: {
+          root,
+          entries: [],
+          bytesRead: 0,
+        },
       },
     });
   });
 
-  it("keeps selected-root paths in actionable filesystem errors", async () => {
-    const missing = join(tmpdir(), "rea-secret-root-that-does-not-exist");
-    const result = await readReferenceSource(missing);
-
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.error.message).toContain(missing);
+  it("returns the selected path in a typed missing-root error", async () => {
+    const root = await createTestTempDirectory("rea-reference-");
+    const missing = join(root, "missing");
+    expect(await readReferenceSource(missing)).toMatchObject({
+      ok: false,
+      error: {
+        tag: "reference-source-reader",
+        code: "invalid-root",
+        message: expect.stringContaining(missing),
+      },
+    });
   });
 
-  it("returns typed failures for cancellation and invalid roots", async () => {
+  it("returns the exact reason when cancelled before traversal", async () => {
     const controller = new AbortController();
     controller.abort();
     const cancelled = await readReferenceSource("/unused", {
@@ -186,12 +279,8 @@ describe("readReferenceSource failures and exclusions", () => {
         tag: "reference-source-reader",
         code: "cancelled",
         message: "Reference source traversal cancelled",
+        cause: controller.signal.reason,
       },
     });
-
-    const invalid = await readReferenceSource("/path/that/does/not/exist");
-    expect(invalid.ok).toBe(false);
-    if (invalid.ok) return;
-    expect(invalid.error.code).toBe("invalid-root");
   });
 });

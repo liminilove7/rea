@@ -1,51 +1,261 @@
-import { expect, it, vi } from "vitest";
+import { createTestProcessCaptureResourceScope } from "../../../tests/fixtures/processCaptureResourceScope.js";
+import { failedInspectionDescriptor } from "../../../tests/fixtures/processInspectionCleanup.js";
+import { assertProcessOwnershipInspectionActive } from "../ProcessInspectionCancellation.js";
+import { expect, it, vi, onTestFinished } from "vitest";
 import { processScenarioSchema } from "../../domain/process/processScenario.js";
 import { AnalysisCapabilityUnavailableError } from "../../domain/analysisErrorCore.js";
 import {
   captureProcessScenario,
-  normalizeCaptureFailure,
-  ProcessCaptureError,
+  capturedRootProcess,
+  retainRootIdentity,
+  retainRootSignaller,
 } from "./ProcessHarness.js";
-import { settleProcessCaptureJournal } from "./ProcessCaptureLifecycle.js";
 import {
-  parseProcessCapture,
-  partialProcessCaptureObservationSchema,
-  processCaptureSchema,
-} from "../../domain/process/processCapture.js";
-import { EMPTY_PROCESS_CAPTURE_EXAMPLE } from "../../domain/process/processCapture.fixture.js";
-import { projectAnalysisError } from "../../domain/analysisErrorProjection.js";
-import { emptyProcessCapture } from "../../domain/process/processCapture.fixture.js";
-import { analysisErrorProjectionSchema } from "../../contracts/errorSchemas.js";
-import { processCaptureCancelled } from "./ProcessCaptureError.js";
-import {
-  releaseProcessResources,
+  settleProcessCaptureJournal,
+  PROCESS_CAPTURE_CLEANUP_INTERVENTION_UNKNOWN,
+  ProcessCaptureResourceScope,
+  createProcessCaptureObservationBuffer,
+  prepareProcessCapture,
   resolveProcessResult,
+  type ProcessCaptureCleanupOutcome,
   type ProcessCaptureCleanupHost,
 } from "./ProcessCaptureLifecycle.js";
-import { DarwinProcessOwnershipInspectionError } from "../DarwinProcessRunTokenReader.js";
+import { parseProcessCapture } from "../../domain/process/processCaptureParsing.js";
+import { projectAnalysisError } from "../../domain/analysisErrorProjection.js";
+import {
+  accountFullyObservedProcessCapture,
+  emptyProcessCapture,
+} from "../../domain/process/processCapture.fixture.js";
+import { analysisErrorProjectionSchema } from "../../domain/analysisErrorProjectionSchema.js";
+import {
+  ProcessCaptureError,
+  processCaptureCancelled,
+} from "./ProcessCaptureError.js";
 
-it("rejects legacy replay output instead of silently discarding it", () => {
-  expect(
-    processCaptureSchema.safeParse({
-      ...EMPTY_PROCESS_CAPTURE_EXAMPLE,
-      protocol_events: [],
-    }).success,
-  ).toBe(false);
+import {
+  partialProcessCaptureObservationSchema,
+  type ProcessCaptureCleanupReport,
+} from "../../domain/process/processCapture.js";
+const emptyFilesystemCoverage =
+  emptyProcessCapture().truncation_details.filesystem_before;
+const incompleteFilesystemCoverage = {
+  ...emptyFilesystemCoverage,
+  enumeration_truncated: true,
+  enumeration_reasons: ["identity_changed"],
+} satisfies typeof emptyFilesystemCoverage;
+const historicalCleanupOutcome = (
+  report: ProcessCaptureCleanupReport,
+): ProcessCaptureCleanupOutcome => ({ report, cleanupLease: undefined });
+
+it("retains cancellation and cleanup facts when ownership baseline inspection aborts", async () => {
+  const controller = new AbortController();
+  const reason = new Error("ownership baseline caller cancellation");
+  const scenario = processScenarioSchema.parse({
+    executable: process.execPath,
+  });
+  await expect(
+    prepareProcessCapture(
+      scenario,
+      controller.signal,
+      async () => ({
+        files: [],
+        truncated: false,
+        completeRoots: [],
+        coverage: emptyFilesystemCoverage,
+      }),
+      {
+        createTemporaryRoot: async () => "/fixture/allocated-root",
+        captureOwnershipBaseline: async () => {
+          controller.abort(reason);
+          assertProcessOwnershipInspectionActive(controller.signal);
+          return [];
+        },
+        cleanup: async () => undefined,
+      },
+      createTestProcessCaptureResourceScope(),
+    ),
+  ).rejects.toMatchObject({
+    reason: "cancelled",
+    cause: reason,
+    message: "process capture was cancelled",
+    cleanupReport: {
+      temporary_root: { state: "cleaned", reason: null },
+    },
+    partialObservation: {
+      observations: {
+        filesystem_snapshots: {
+          before: {
+            state: "available",
+            value: {
+              files: [],
+              truncated: false,
+              completeRoots: [],
+              coverage: emptyFilesystemCoverage,
+            },
+          },
+        },
+      },
+    },
+  });
 });
 
-it("preserves the actionable Darwin ownership compiler prerequisite", () => {
-  const normalized = normalizeCaptureFailure(
-    new DarwinProcessOwnershipInspectionError(
-      "macOS process ownership inspection requires the Apple Swift compiler via xcrun",
-    ),
-    undefined,
-  );
-
-  expect(normalized).toBeInstanceOf(ProcessCaptureError);
-  expect(normalized).toMatchObject({
-    message:
-      "macOS process ownership inspection requires the Apple Swift compiler via xcrun",
+it("keeps prelaunch snapshot evidence and the ownership failure when root cleanup throws", async () => {
+  const ownershipFailure = new Error("process identity baseline denied");
+  const scenario = processScenarioSchema.parse({
+    executable: process.execPath,
+    filesystem_observation_paths: ["/fixture/root"],
   });
+  const resources = new ProcessCaptureResourceScope();
+  let cleanupDenied = true;
+  onTestFinished(async () => {
+    cleanupDenied = false;
+    await resources.close();
+  });
+  try {
+    await prepareProcessCapture(
+      scenario,
+      undefined,
+      async () => ({
+        files: [],
+        truncated: true,
+        completeRoots: [],
+        coverage: incompleteFilesystemCoverage,
+      }),
+      {
+        createTemporaryRoot: async () => "/fixture/allocated-root",
+        captureOwnershipBaseline: async () => {
+          throw ownershipFailure;
+        },
+        cleanup: async () => {
+          if (cleanupDenied) throw new Error("root removal denied");
+        },
+      },
+      resources,
+    );
+    throw new Error("expected preparation failure");
+  } catch (cause: unknown) {
+    if (!(cause instanceof ProcessCaptureError)) throw cause;
+    expect(cause.cause).toBe(ownershipFailure);
+    const incomplete = cause.partialObservation;
+    if (incomplete === undefined || !("observations" in incomplete))
+      throw new Error("expected incomplete preparation observations");
+    expect(
+      Object.keys(incomplete.observations),
+      "a default scenario keeps the base observation keys through the preparation path",
+    ).not.toContain("finalization");
+    expect(
+      analysisErrorProjectionSchema.parse(projectAnalysisError(cause)),
+    ).toMatchObject({
+      code: "cleanup_incomplete",
+      details: {
+        execution_failure: ownershipFailure.message,
+        cleanup_report: {
+          temporary_root: { state: "failed", reason: "root removal denied" },
+        },
+        partial_observation: {
+          observations: {
+            filesystem_snapshots: {
+              before: {
+                state: "available",
+                value: {
+                  files: [],
+                  truncated: true,
+                  completeRoots: [],
+                  coverage: incompleteFilesystemCoverage,
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+  }
+});
+
+it("projects complete after-snapshot metadata when a later capture stage fails", () => {
+  const scenario = processScenarioSchema.parse({
+    executable: process.execPath,
+    filesystem_observation_paths: ["/fixture/root"],
+  });
+  const observations = createProcessCaptureObservationBuffer({
+    frames: [],
+    interactions: [],
+    samples: [],
+    eventJournal: [],
+    before: {
+      files: [],
+      truncated: false,
+      completeRoots: [],
+      coverage: emptyFilesystemCoverage,
+    },
+  });
+  observations.filesystem_snapshots.after = {
+    state: "available",
+    value: {
+      files: [],
+      truncated: true,
+      completeRoots: [],
+      coverage: incompleteFilesystemCoverage,
+    },
+  };
+  const cleanup = {
+    owned_process_group: { state: "cleaned" as const, reason: null },
+    terminal_renderer: { state: "cleaned" as const, reason: null },
+    temporary_root: { state: "cleaned" as const, reason: null },
+  };
+
+  let error: ProcessCaptureError | undefined;
+  try {
+    resolveProcessResult(
+      undefined,
+      new Error("capture manifest failed after final snapshot"),
+      historicalCleanupOutcome(cleanup),
+      observations,
+      { scenario },
+    );
+  } catch (cause: unknown) {
+    if (!(cause instanceof ProcessCaptureError)) throw cause;
+    error = cause;
+  }
+  if (error === undefined) throw new Error("expected capture failure");
+
+  expect(
+    analysisErrorProjectionSchema.parse(projectAnalysisError(error)),
+  ).toMatchObject({
+    details: {
+      partial_observation: {
+        observations: {
+          filesystem_snapshots: {
+            after: {
+              state: "available",
+              value: {
+                files: [],
+                truncated: true,
+                completeRoots: [],
+                coverage: incompleteFilesystemCoverage,
+              },
+            },
+          },
+        },
+      },
+    },
+  });
+});
+
+it("settles the capture journal when the application timer is unavailable", async () => {
+  const applicationTimer = vi
+    .spyOn(globalThis, "setTimeout")
+    .mockImplementation(() => {
+      throw new Error("application timer is unavailable");
+    });
+  try {
+    await expect(
+      settleProcessCaptureJournal([], 0, 50),
+    ).resolves.toBeUndefined();
+    expect(applicationTimer).not.toHaveBeenCalled();
+  } finally {
+    applicationTimer.mockRestore();
+  }
 });
 
 it("waits for terminal observations delivered after the exit callback", async () => {
@@ -73,6 +283,33 @@ it("waits for terminal observations delivered after the exit callback", async ()
   expect(journal[1]).toMatchObject({ collection: "frames", index: 1 });
 });
 
+it("does not settle while a trailing observation is already due behind a stalled event loop", async () => {
+  const journal: Array<{
+    capture_order: number;
+    collection: "frames";
+    index: number;
+  }> = [{ capture_order: 0, collection: "frames", index: 0 }];
+  const lateFrame = new Promise<void>((resolve) => {
+    setTimeout(() => {
+      journal.push({ capture_order: 1, collection: "frames", index: 1 });
+      resolve();
+    }, 12);
+  });
+
+  const wait = settleProcessCaptureJournal(journal, 20, 200);
+  // Stall the event loop past the quiet window so the settle wake-up and the
+  // trailing observation are both already due when timer callbacks resume.
+  const stalledUntil = Date.now() + 40;
+  while (Date.now() < stalledUntil) {
+    // Deliberately occupy the loop; no timer can run until this returns.
+  }
+  await wait;
+
+  expect(journal).toHaveLength(2);
+  expect(journal[1]).toMatchObject({ collection: "frames", index: 1 });
+  await lateFrame;
+});
+
 it("keeps empty cleanup exception messages actionable in the report", async () => {
   const host: ProcessCaptureCleanupHost = {
     platform: process.platform,
@@ -80,15 +317,11 @@ it("keeps empty cleanup exception messages actionable in the report", async () =
       cleaned: false,
       reason: "unused process cleanup",
     }),
-    verifyTokenOwnedProcesses: async () => ({
-      cleaned: false,
-      reason: "unused process cleanup",
-    }),
     removeTemporaryRoot: async () => {
       throw new Error("");
     },
   };
-  const report = await releaseProcessResources({
+  const outcome = await new ProcessCaptureResourceScope().release({
     timers: new Set(),
     terminal: undefined,
     renderer: undefined,
@@ -97,50 +330,88 @@ it("keeps empty cleanup exception messages actionable in the report", async () =
     host,
   });
 
-  expect(report.temporary_root).toEqual({ state: "failed", reason: "Error" });
+  expect(outcome.report.temporary_root).toEqual({
+    state: "failed",
+    reason: "Error",
+  });
 });
 
-it("waits for token-owned processes to exit after one cleanup signal", async () => {
-  vi.useFakeTimers();
+it("retains observations and retries the temporary root when process cleanup throws", async () => {
+  const cleanupFailure = new Error("termination inspection failed");
+  let rootRemovalFails = true;
+  const removeTemporaryRoot = vi.fn(async () => {
+    if (rootRemovalFails) throw new Error("root removal denied");
+  });
+  let failing = true;
+  const scope = new ProcessCaptureResourceScope();
+  const host: ProcessCaptureCleanupHost = {
+    platform: "linux",
+    cleanupProcessGroup: async () => {
+      if (failing) throw cleanupFailure;
+      return { cleaned: true, signaled: true };
+    },
+    removeTemporaryRoot,
+  };
+  const cleanup = await scope.release({
+    timers: new Set(),
+    terminal: { pid: 321 },
+    renderer: undefined,
+    runId: "fixture-run",
+    temporaryRoot: "/fixture/root",
+    host,
+  });
+
+  expect(removeTemporaryRoot).not.toHaveBeenCalled();
+  expect(cleanup.report.temporary_root).toEqual({
+    state: "unverified",
+    reason: `temporary root retained because owned process cleanup is failed: ${cleanupFailure.message}`,
+  });
+  expect(cleanup.report.owned_process_group).toMatchObject({
+    state: "failed",
+    reason: cleanupFailure.message,
+  });
+  expect(cleanup.cleanupLease?.cleanupResources).toEqual([
+    "owned_process_group",
+    "/fixture/root",
+  ]);
+  const executionFailure = new Error("capture snapshot failed");
+  const capture = parseProcessCapture({
+    ...accountFullyObservedProcessCapture({
+      ...emptyProcessCapture(),
+      frames: [{ sequence: 0, at_ms: 0, data: "collected before failure" }],
+    }),
+    event_journal: [],
+  });
   try {
-    let verificationCalls = 0;
-    const exitsAt = Date.now() + 50;
-    let cleanupCalls = 0;
-    const host: ProcessCaptureCleanupHost = {
-      platform: "linux",
-      cleanupProcessGroup: async () => {
-        cleanupCalls += 1;
-        return { cleaned: true, signaled: true };
+    resolveProcessResult(capture, executionFailure, cleanup);
+    throw new Error("expected cleanup failure");
+  } catch (cause: unknown) {
+    if (!(cause instanceof ProcessCaptureError)) throw cause;
+    expect(cause.cause).toBe(executionFailure);
+    expect(
+      analysisErrorProjectionSchema.parse(projectAnalysisError(cause)),
+    ).toMatchObject({
+      code: "cleanup_incomplete",
+      details: {
+        resources: ["owned_process_group", "/fixture/root"],
+        cleanup_report: cleanup.report,
+        execution_failure: "capture snapshot failed",
+        partial_observation: {
+          capture: { frames: [{ data: "collected before failure" }] },
+        },
       },
-      verifyTokenOwnedProcesses: async () => {
-        verificationCalls += 1;
-        return Date.now() < exitsAt
-          ? { cleaned: false, reason: "owned process is exiting" }
-          : { cleaned: true, signaled: false };
-      },
-      removeTemporaryRoot: async () => undefined,
-    };
-    const result = releaseProcessResources({
-      timers: new Set(),
-      terminal: { pid: 321 },
-      renderer: undefined,
-      runId: "fixture-run",
-      temporaryRoot: "/fixture/root",
-      host,
     });
-
-    await vi.runAllTimersAsync();
-    const report = await result;
-
-    expect(report.owned_process_group).toEqual({
-      state: "cleaned",
-      reason: null,
-    });
-    expect(cleanupCalls).toBe(1);
-    expect(verificationCalls).toBeGreaterThan(1);
-  } finally {
-    vi.useRealTimers();
   }
+  failing = false;
+  await expect(scope.retryCleanup()).rejects.toMatchObject({
+    cleanupResources: ["/fixture/root"],
+  });
+  expect(cleanup.cleanupLease?.cleanupResources).toEqual(["/fixture/root"]);
+  rootRemovalFails = false;
+  await scope.retryCleanup();
+  expect(removeTemporaryRoot).toHaveBeenCalledWith("/fixture/root");
+  await scope.close();
+  expect(removeTemporaryRoot).toHaveBeenCalledTimes(2);
 });
 
 it("retains unrelated withheld processes through cleanup, capture, and JSON", async () => {
@@ -151,16 +422,12 @@ it("retains unrelated withheld processes through cleanup, capture, and JSON", as
       signaled: true,
       unverified: [
         { pid: 900, diagnostic: "platform_binary_environment_withheld" },
+        { pid: 901, diagnostic: "foreign uid: EINVAL" },
       ],
-    }),
-    verifyTokenOwnedProcesses: async () => ({
-      cleaned: true,
-      signaled: false,
-      unverified: [{ pid: 901, diagnostic: "foreign uid: EINVAL" }],
     }),
     removeTemporaryRoot: async () => undefined,
   };
-  const report = await releaseProcessResources({
+  const outcome = await new ProcessCaptureResourceScope().release({
     timers: new Set(),
     terminal: { pid: 321 },
     renderer: undefined,
@@ -172,7 +439,7 @@ it("retains unrelated withheld processes through cleanup, capture, and JSON", as
     { pid: 900, reason: "platform_binary_environment_withheld" },
     { pid: 901, reason: "foreign uid: EINVAL" },
   ];
-  expect(report.owned_process_group).toEqual({
+  expect(outcome.report.owned_process_group).toEqual({
     state: "cleaned",
     reason: null,
     unverified_processes: unverified,
@@ -180,7 +447,7 @@ it("retains unrelated withheld processes through cleanup, capture, and JSON", as
   const original = emptyProcessCapture();
   const { cleanup: previousCleanup, ...pending } = original;
   for (const input of [pending, original]) {
-    const resolved = resolveProcessResult(input, undefined, report);
+    const resolved = resolveProcessResult(input, undefined, outcome);
     const serialized: unknown = JSON.parse(JSON.stringify(resolved));
     const capture = parseProcessCapture(serialized);
     expect(capture.cleanup).toEqual({
@@ -189,6 +456,7 @@ it("retains unrelated withheld processes through cleanup, capture, and JSON", as
     });
     expect(capture.residual_unknowns).toEqual([
       ...original.residual_unknowns,
+      PROCESS_CAPTURE_CLEANUP_INTERVENTION_UNKNOWN,
       {
         scope: "process",
         reason: expect.stringContaining("900 could not be verified"),
@@ -198,52 +466,6 @@ it("retains unrelated withheld processes through cleanup, capture, and JSON", as
         reason: expect.stringContaining("901 could not be verified"),
       },
     ]);
-  }
-});
-
-it("retains the last ownership failure when the verification grace expires", async () => {
-  vi.useFakeTimers();
-  try {
-    let verificationCalls = 0;
-    let cleanupCalls = 0;
-    const host: ProcessCaptureCleanupHost = {
-      platform: "linux",
-      cleanupProcessGroup: async () => {
-        cleanupCalls += 1;
-        return { cleaned: true, signaled: true };
-      },
-      verifyTokenOwnedProcesses: async () => {
-        verificationCalls += 1;
-        return {
-          cleaned: false,
-          reason:
-            verificationCalls === 1
-              ? "owned process has not exited yet"
-              : "owned process remained after identity recheck",
-        };
-      },
-      removeTemporaryRoot: async () => undefined,
-    };
-    const result = releaseProcessResources({
-      timers: new Set(),
-      terminal: { pid: 322 },
-      renderer: undefined,
-      runId: "fixture-run",
-      temporaryRoot: "/fixture/root",
-      host,
-    });
-
-    await vi.runAllTimersAsync();
-    const report = await result;
-
-    expect(report.owned_process_group).toEqual({
-      state: "unverified",
-      reason: "owned process remained after identity recheck",
-    });
-    expect(cleanupCalls).toBe(1);
-    expect(verificationCalls).toBeGreaterThan(1);
-  } finally {
-    vi.useRealTimers();
   }
 });
 
@@ -258,14 +480,10 @@ it("passes sampled detached groups into cleanup even when their token is unknown
         reason: "sampled group has no verifiable run token",
       };
     },
-    verifyTokenOwnedProcesses: async () => ({
-      cleaned: true,
-      signaled: false,
-    }),
     removeTemporaryRoot: async () => undefined,
   };
 
-  const report = await releaseProcessResources({
+  const outcome = await new ProcessCaptureResourceScope().release({
     timers: new Set(),
     terminal: { pid: 321 },
     renderer: undefined,
@@ -276,7 +494,7 @@ it("passes sampled detached groups into cleanup even when their token is unknown
   });
 
   expect(sampledGroups).toEqual([654]);
-  expect(report.owned_process_group).toEqual({
+  expect(outcome.report.owned_process_group).toEqual({
     state: "unverified",
     reason: "sampled group has no verifiable run token",
   });
@@ -285,18 +503,20 @@ it("passes sampled detached groups into cleanup even when their token is unknown
 it("retains observations and both causes when process cleanup is unverifiable", () => {
   const verified = emptyProcessCapture();
   const capture = parseProcessCapture({
-    ...verified,
-    frames: [{ sequence: 0, at_ms: 0, data: "observed output" }],
-    process_samples: [
-      {
-        at_ms: 1,
-        pid: 654,
-        parent_pid: 321,
-        command: "sanitized-detached-child",
-        process_group_id: 654,
-        session_id: 654,
-      },
-    ],
+    ...accountFullyObservedProcessCapture({
+      ...verified,
+      frames: [{ sequence: 0, at_ms: 0, data: "observed output" }],
+      process_samples: [
+        {
+          at_ms: 1,
+          pid: 654,
+          parent_pid: 321,
+          command: "sanitized-detached-child",
+          process_group_id: 654,
+          session_id: 654,
+        },
+      ],
+    }),
     event_journal: [],
   });
   const executionFailure = new Error("capture ended after a fixture error");
@@ -315,7 +535,11 @@ it("retains observations and both causes when process cleanup is unverifiable", 
 
   let error: ProcessCaptureError | undefined;
   try {
-    resolveProcessResult(capture, executionFailure, cleanup);
+    resolveProcessResult(
+      capture,
+      executionFailure,
+      historicalCleanupOutcome(cleanup),
+    );
   } catch (cause: unknown) {
     if (!(cause instanceof ProcessCaptureError)) throw cause;
     error = cause;
@@ -369,7 +593,16 @@ it("retains observations and both causes when process cleanup is unverifiable", 
   if (!("capture" in partialObservation))
     throw new Error("expected completed partial capture observations");
   const partialCapture = partialObservation.capture;
-  expect(() => parseProcessCapture(partialCapture)).toThrow();
+  expect(() => parseProcessCapture(partialCapture)).toThrow(
+    expect.objectContaining({
+      issues: expect.arrayContaining([
+        expect.objectContaining({
+          path: ["settlement", "cleanup_outcome"],
+          code: "invalid_value",
+        }),
+      ]),
+    }),
+  );
 });
 
 it("projects execution and cleanup failures when capture never completed", () => {
@@ -385,7 +618,11 @@ it("projects execution and cleanup failures when capture never completed", () =>
 
   let error: ProcessCaptureError | undefined;
   try {
-    resolveProcessResult(undefined, executionFailure, cleanup);
+    resolveProcessResult(
+      undefined,
+      executionFailure,
+      historicalCleanupOutcome(cleanup),
+    );
   } catch (cause: unknown) {
     if (!(cause instanceof ProcessCaptureError)) throw cause;
     error = cause;
@@ -405,8 +642,10 @@ it("projects execution and cleanup failures when capture never completed", () =>
 
 it("retains completed observations when finalization fails after clean cleanup", () => {
   const capture = parseProcessCapture({
-    ...emptyProcessCapture(),
-    frames: [{ sequence: 0, at_ms: 0, data: "observed before finalization" }],
+    ...accountFullyObservedProcessCapture({
+      ...emptyProcessCapture(),
+      frames: [{ sequence: 0, at_ms: 0, data: "observed before finalization" }],
+    }),
     event_journal: [],
   });
   const executionFailure = new Error("final filesystem snapshot failed");
@@ -418,7 +657,11 @@ it("retains completed observations when finalization fails after clean cleanup",
 
   let error: ProcessCaptureError | undefined;
   try {
-    resolveProcessResult(capture, executionFailure, cleanup);
+    resolveProcessResult(
+      capture,
+      executionFailure,
+      historicalCleanupOutcome(cleanup),
+    );
   } catch (cause: unknown) {
     if (!(cause instanceof ProcessCaptureError)) throw cause;
     error = cause;
@@ -456,39 +699,67 @@ it("retains completed observations when finalization fails after clean cleanup",
   ).toBe(true);
 });
 
-it("preserves cancellation while projecting observations and successful cleanup", () => {
-  const capture = parseProcessCapture({
-    ...emptyProcessCapture(),
-    frames: [{ sequence: 0, at_ms: 0, data: "observed before cancellation" }],
-    event_journal: [],
-  });
-  const cleanup = {
-    owned_process_group: { state: "cleaned" as const, reason: null },
-    terminal_renderer: { state: "cleaned" as const, reason: null },
-    temporary_root: { state: "cleaned" as const, reason: null },
-  };
-  let error: ProcessCaptureError | undefined;
-  try {
-    resolveProcessResult(capture, processCaptureCancelled(), cleanup);
-  } catch (cause: unknown) {
-    if (!(cause instanceof ProcessCaptureError)) throw cause;
-    error = cause;
-  }
-  if (error === undefined) throw new Error("expected cancellation");
-
-  expect(projectAnalysisError(error)).toMatchObject({
-    code: "cancelled",
-    message: "Process capture was cancelled. Start it again when ready.",
-    details: {
-      operation: "process_capture",
-      cleanup: "complete",
-      cleanup_report: cleanup,
-      partial_observation: {
-        capture: { frames: [{ data: "observed before cancellation" }] },
+it.each([false, true])(
+  "preserves finalization cancellation alongside cleanup intervention=%s",
+  async (signaled) => {
+    const capture = parseProcessCapture({
+      ...accountFullyObservedProcessCapture({
+        ...emptyProcessCapture(),
+        frames: [
+          { sequence: 0, at_ms: 0, data: "observed before cancellation" },
+        ],
+      }),
+      event_journal: [],
+    });
+    const cleanup = await new ProcessCaptureResourceScope().release({
+      timers: new Set(),
+      terminal: { pid: 321 },
+      renderer: undefined,
+      runId: "finalization-cancellation",
+      temporaryRoot: "/fixture/root",
+      host: {
+        platform: "linux",
+        cleanupProcessGroup: async () => ({ cleaned: true, signaled }),
+        removeTemporaryRoot: async () => undefined,
       },
-    },
-  });
-});
+    });
+    const reason = { request: "cancel after resource cleanup" };
+    let error: ProcessCaptureError | undefined;
+    try {
+      resolveProcessResult(capture, processCaptureCancelled(reason), cleanup);
+    } catch (cause: unknown) {
+      if (!(cause instanceof ProcessCaptureError)) throw cause;
+      error = cause;
+    }
+    if (error === undefined) throw new Error("expected cancellation");
+
+    expect(error.cause).toBe(reason);
+    expect(projectAnalysisError(error)).toMatchObject({
+      code: "cancelled",
+      message: expect.stringMatching(/process capture.*cancelled.*again/iu),
+      details: {
+        operation: "process_capture",
+        cleanup: "complete",
+        cleanup_report: cleanup.report,
+        partial_observation: {
+          capture: {
+            frames: [{ data: "observed before cancellation" }],
+            settlement: {
+              cleanup_outcome: signaled ? "cleaned" : "not_required",
+            },
+            ...(signaled
+              ? {
+                  residual_unknowns: expect.arrayContaining([
+                    PROCESS_CAPTURE_CLEANUP_INTERVENTION_UNKNOWN,
+                  ]),
+                }
+              : {}),
+          },
+        },
+      },
+    });
+  },
+);
 
 it("fails closed on Windows before resolving or launching scenario paths", async () => {
   const scenario = processScenarioSchema.parse({
@@ -512,4 +783,168 @@ it("fails closed on Windows before resolving or launching scenario paths", async
       reason: result.error.reason,
     },
   });
+});
+
+it.each([
+  ["a vanished root", async () => undefined, { delivery: "gone" }],
+  [
+    "an unreadable identity",
+    async () => ({ state: "unavailable" as const, reason: "unsupported" }),
+    { delivery: "unverified", reason: "unsupported" },
+  ],
+  [
+    "a failed identity read",
+    async () => {
+      throw new Error("ps failed");
+    },
+    { delivery: "unverified", reason: "ps failed" },
+  ],
+])(
+  "never signals without a retained identity: %s",
+  async (_label, read, delivery) => {
+    const signal = vi.fn(async () => "signaled" as const);
+    const signalRoot = retainRootSignaller(
+      4242,
+      retainRootIdentity(4242, "captured-run", read),
+      signal,
+    );
+
+    expect(
+      await signalRoot.signal("SIGTERM"),
+      "the delivery result is recorded",
+    ).toEqual(delivery);
+    expect(signal, "no identity means no signal at all").not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  [
+    "a readable identity",
+    { state: "identity", identity: "id-launch" } as const,
+    false,
+    { state: "observed", pid: 4242, start_time: "id-launch" },
+  ],
+  [
+    "PID normalization",
+    { state: "identity", identity: "id-launch" } as const,
+    true,
+    { state: "withheld-by-caller" },
+  ],
+  [
+    "a vanished root",
+    { state: "gone" } as const,
+    false,
+    {
+      state: "unknown",
+      reason: "the root process exited before its start identity was read",
+    },
+  ],
+  [
+    "an unverified identity",
+    { state: "unverified", reason: "token mismatch" } as const,
+    false,
+    { state: "unknown", reason: "token mismatch" },
+  ],
+])(
+  "records the root process from the launch identity: %s",
+  (_label, identity, pidsNormalized, expected) => {
+    expect(
+      capturedRootProcess(4242, identity, pidsNormalized),
+      "a PID is recorded only with its start identity, and never when the caller normalized PIDs",
+    ).toEqual(expected);
+  },
+);
+
+it("keeps the inspection failure of a delivery that settles after the caller stopped waiting", async () => {
+  const file = await failedInspectionDescriptor();
+  let rejectDelivery: (cause: unknown) => void = () => undefined;
+  const delivery = new Promise<never>((_resolve, reject) => {
+    rejectDelivery = reject;
+  });
+  // The signaller awaits it; this only keeps the early rejection handled.
+  delivery.catch(() => undefined);
+  const signalRoot = retainRootSignaller(
+    4242,
+    retainRootIdentity(4242, "captured-run", async () => ({
+      state: "readable",
+      identity: "id-launch",
+    })),
+    () => delivery,
+  );
+
+  void signalRoot.signal("SIGTERM");
+  const settled = signalRoot.settled();
+  rejectDelivery(file.failure);
+
+  expect(
+    await settled,
+    "the late identity-check failure is handed to the run, not dropped",
+  ).toHaveLength(1);
+  expect(
+    await signalRoot.settled(),
+    "each failure is handed over once",
+  ).toEqual([]);
+});
+
+it.each(["signaled", "gone", "identity-changed", "unverified"] as const)(
+  "reports the identity-checked delivery result %s unchanged",
+  async (delivery) => {
+    const signalRoot = retainRootSignaller(
+      4242,
+      retainRootIdentity(4242, "captured-run", async () => ({
+        state: "readable",
+        identity: "id-launch",
+      })),
+      async () => delivery,
+    );
+
+    expect(
+      await signalRoot.signal("SIGKILL"),
+      "the signaller result is not coerced",
+    ).toEqual(
+      delivery === "unverified"
+        ? {
+            delivery,
+            reason:
+              "start identity could not be verified or the signal call failed",
+          }
+        : { delivery },
+    );
+  },
+);
+
+it("keeps a non-empty reason when the identity inspection fails without a message", async () => {
+  const signalRoot = retainRootSignaller(
+    4242,
+    retainRootIdentity(4242, "captured-run", async () => {
+      throw new Error();
+    }),
+    vi.fn(async () => "signaled" as const),
+  );
+
+  const result = await signalRoot.signal("SIGTERM");
+
+  expect(result.delivery, "the attempt is unverified").toBe("unverified");
+  expect(
+    result.reason?.length,
+    "the reason is never empty, which the capture schema would reject",
+  ).toBeGreaterThan(0);
+});
+
+it("keeps a non-empty reason when the identity diagnostic is empty", async () => {
+  const signalRoot = retainRootSignaller(
+    4242,
+    retainRootIdentity(4242, "captured-run", async () => ({
+      state: "unavailable" as const,
+      reason: "",
+    })),
+    vi.fn(async () => "signaled" as const),
+  );
+
+  const result = await signalRoot.signal("SIGTERM");
+
+  expect(
+    result.reason?.length,
+    "an empty diagnostic is replaced by a named fallback",
+  ).toBeGreaterThan(0);
 });

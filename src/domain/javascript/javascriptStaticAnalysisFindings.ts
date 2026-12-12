@@ -1,5 +1,4 @@
 import type {
-  JavaScriptAnalysisAccumulator,
   JavaScriptFindingContext,
   JavaScriptModuleRange,
   LocatedJavaScriptFinding,
@@ -114,7 +113,7 @@ export const addLocatedFinding = <
 
 /** Reserve one deterministic finding key before mutating an accumulator. */
 export const addFindingOnce = (
-  accumulator: JavaScriptAnalysisAccumulator,
+  accumulator: { readonly seen: Set<string> },
   key: string,
   add: () => void,
 ): void => {
@@ -130,7 +129,11 @@ export const finalizeLocatedFindings = <
   values: readonly LocatedJavaScriptFinding<Value>[],
   modules: JavaScriptModuleRangeIndex,
 ): Value[] =>
-  values.map(({ offset, value }) => ({
-    ...value,
-    module_key: modules.find(offset)?.key ?? null,
-  }));
+  values.map(({ offset, value }) => {
+    const module = modules.find(offset);
+    return {
+      ...value,
+      module_key: module?.key ?? null,
+      ...(module === undefined ? {} : { module_runtime: module.runtime }),
+    };
+  });

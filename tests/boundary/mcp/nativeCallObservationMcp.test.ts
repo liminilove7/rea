@@ -1,3 +1,4 @@
+import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
 import { createHash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -17,6 +18,7 @@ import { createServer } from "../../../src/server/createServer.js";
 import { createTestBinarySession } from "../../fixtures/binarySession.js";
 import { NativeFixtureRunner } from "../../fixtures/nativeCommands.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
+import { createMcpSchemaValidation } from "../../fixtures/mcpSchemaValidation.js";
 
 /** A thin little-endian arm64 MH_EXECUTE header with no load commands. */
 const machoHeader = (): Buffer => {
@@ -31,6 +33,12 @@ const tracer: NativeCallTracer & { calls: number } = {
   calls: 0,
   trace(request) {
     this.calls++;
+    expect(request.input.environment).toEqual(
+      JSON.parse(
+        '{"__proto__":"selected literal value","constructor":"ordinary value"}',
+      ),
+    );
+    expect(Object.hasOwn(request.input.environment, "__proto__")).toBe(true);
     return Promise.resolve(
       ok({
         debugger: {
@@ -60,7 +68,16 @@ const tracer: NativeCallTracer & { calls: number } = {
           breakpoints: request.input.breakpoints.map((_, index) => ({
             index,
             location_count: 1,
-            locations: [],
+            locations: [
+              {
+                load_address: "0x1000",
+                file_address: "0x1000",
+                module: "Tool",
+                module_path: request.executable,
+                symbol: "open",
+                source_location: { file_path: null, line: 23, column: null },
+              },
+            ],
           })),
           events: [],
           resource_limit_reached: false,
@@ -73,6 +90,7 @@ const tracer: NativeCallTracer & { calls: number } = {
             stderr_complete: true,
           },
           other_stops: [],
+          unattributed_breakpoint_stops: 0,
         },
         stdout: { text: "", bytes: 0, truncated: false, complete: true },
         stderr: { text: "", bytes: 0, truncated: false, complete: true },
@@ -80,6 +98,7 @@ const tracer: NativeCallTracer & { calls: number } = {
       }),
     );
   },
+  close: () => Promise.resolve(ok(null)),
 };
 
 it("routes observe_native_calls through MCP with schema-checked input and output", async () => {
@@ -87,10 +106,18 @@ it("routes observe_native_calls through MCP with schema-checked input and output
   const path = join(directory, "Tool");
   await writeFile(path, machoHeader());
   const session = createTestBinarySession(
-    new NativeMacOSProvider(new NativeFixtureRunner(), "darwin", tracer),
+    new NativeMacOSProvider(
+      {},
+      new NativeFixtureRunner(),
+      "darwin",
+      () => tracer,
+    ),
   );
-  const server = createServer(session, session);
-  const client = new Client({ name: "native-calls-mcp-test", version: "1" });
+  const server = createServer({ kind: "session", session });
+  const client = new Client(
+    { name: "native-calls-mcp-test", version: "1" },
+    { jsonSchemaValidator: createMcpSchemaValidation() },
+  );
   const [clientTransport, serverTransport] =
     InMemoryTransport.createLinkedPair();
   try {
@@ -106,19 +133,55 @@ it("routes observe_native_calls through MCP with schema-checked input and output
       arguments: {
         breakpoints: [{ kind: "function", name: "open" }],
         duration_ms: 1000,
+        environment: JSON.parse(
+          '{"__proto__":"selected literal value","constructor":"ordinary value"}',
+        ),
       },
     });
     expect(called.isError, JSON.stringify(called.structuredContent)).not.toBe(
       true,
     );
     const result = nativeCallObservationResultSchema.parse(
-      z.object({ result: z.unknown() }).parse(called.structuredContent).result,
+      z
+        .object({ normalized_result: z.unknown() })
+        .parse(called.structuredContent).normalized_result,
     );
     expect(result.process).toMatchObject({ pid: 99, outcome: "exited" });
+    expect(result.breakpoints[0]?.locations[0]?.source_location).toEqual({
+      file_path: null,
+      line: 23,
+      column: null,
+    });
+
+    expect(result.target.environment).toEqual(
+      JSON.parse(
+        '{"__proto__":"selected literal value","constructor":"ordinary value"}',
+      ),
+    );
+    expect(Object.hasOwn(result.target.environment, "__proto__")).toBe(true);
     expect(result.breakpoints[0]?.request).toEqual({
       kind: "function",
       name: "open",
       module: null,
+    });
+    const invalidEnvironment = await client.callTool({
+      name: "observe_native_calls",
+      arguments: {
+        breakpoints: [{ kind: "function", name: "open" }],
+        environment: JSON.parse('{"__proto__":7}'),
+      },
+    });
+    expect(parseMcpToolError(invalidEnvironment).error).toMatchObject({
+      code: "invalid_request",
+      details: {
+        issues: [
+          expect.objectContaining({
+            path: ["environment", "__proto__"],
+            reason: "invalid_type",
+            expected: "string",
+          }),
+        ],
+      },
     });
     const rejected = await client.callTool({
       name: "observe_native_calls",
@@ -134,6 +197,62 @@ it("routes observe_native_calls through MCP with schema-checked input and output
     await server.close();
   }
 });
+
+const partialObservationFor = (options: {
+  readonly path: string;
+  readonly sha256: string;
+  readonly arguments: string[];
+  readonly environment: Record<string, string>;
+  readonly workingDirectory: string;
+  readonly reason: "cancelled" | "cleanup-failure";
+}) =>
+  nativeCallPartialObservationSchema.parse({
+    kind: "native-call-observation",
+    target: {
+      path: options.path,
+      sha256: options.sha256,
+      architecture: "arm64",
+      arguments: options.arguments,
+      environment: options.environment,
+      working_directory: options.workingDirectory,
+    },
+    process: {
+      pid: 4242,
+      stdout: {
+        text: "partial target output",
+        bytes: 21,
+        truncated: true,
+        complete: false,
+      },
+      stderr: {
+        text: "debugger diagnostic",
+        bytes: 19,
+        truncated: false,
+        complete: false,
+      },
+      other_stops: ["signal SIGSTOP"],
+    },
+    debugger: { version: "lldb-fixture" },
+    events: [
+      {
+        sequence: 0,
+        elapsed_ms: 4,
+        thread_id: 3,
+        breakpoint_index: 0,
+        load_address: "0x1000",
+        file_address: "0x1000",
+        module: "Tool",
+        module_path: options.path,
+        symbol: "open",
+        receiver_class: null,
+        selector: null,
+        registers: [{ name: "x0", value: "0x2" }],
+        backtrace: [],
+      },
+    ],
+    coverage: { status: "partial", reason: options.reason },
+    limitations: ["Observation ended before the requested window completed."],
+  });
 
 it.each([
   ["cancelled", "cancelled", undefined],
@@ -158,57 +277,16 @@ it.each([
     const launchArguments = ["--fixture", "selected argument"];
     const launchEnvironment = { REA_NATIVE_FIXTURE: "selected value" };
     const workingDirectory = directory;
-    const partialObservation = nativeCallPartialObservationSchema.parse({
-      kind: "native-call-observation",
-      target: {
-        path,
-        sha256,
-        architecture: "arm64",
-        arguments: launchArguments,
-        environment: launchEnvironment,
-        working_directory: workingDirectory,
-      },
-      process: {
-        pid: 4242,
-        stdout: {
-          text: "partial target output",
-          bytes: 21,
-          truncated: true,
-          complete: false,
-        },
-        stderr: {
-          text: "debugger diagnostic",
-          bytes: 19,
-          truncated: false,
-          complete: false,
-        },
-        other_stops: ["signal SIGSTOP"],
-      },
-      debugger: { version: "lldb-fixture" },
-      events: [
-        {
-          sequence: 0,
-          elapsed_ms: 4,
-          thread_id: 3,
-          breakpoint_index: 0,
-          load_address: "0x1000",
-          file_address: "0x1000",
-          module: "Tool",
-          module_path: path,
-          symbol: "open",
-          receiver_class: null,
-          selector: null,
-          registers: [{ name: "x0", value: "0x2" }],
-          backtrace: [],
-        },
-      ],
-      coverage: {
-        status: "partial",
-        reason: cleanup === undefined ? "cancelled" : "cleanup-failure",
-      },
-      limitations: ["Observation ended before the requested window completed."],
+    const partialObservation = partialObservationFor({
+      path,
+      sha256,
+      arguments: launchArguments,
+      environment: launchEnvironment,
+      workingDirectory,
+      reason: cleanup === undefined ? "cancelled" : "cleanup-failure",
     });
     const tracer: NativeCallTracer = {
+      close: () => Promise.resolve(ok(null)),
       trace: () =>
         Promise.resolve(
           err(
@@ -228,13 +306,21 @@ it.each([
         ),
     };
     const session = createTestBinarySession(
-      new NativeMacOSProvider(new NativeFixtureRunner(), "darwin", tracer),
+      new NativeMacOSProvider(
+        {},
+        new NativeFixtureRunner(),
+        "darwin",
+        () => tracer,
+      ),
     );
-    const server = createServer(session, session);
-    const client = new Client({
-      name: "native-calls-partial-mcp-test",
-      version: "1",
-    });
+    const server = createServer({ kind: "session", session });
+    const client = new Client(
+      {
+        name: "native-calls-partial-mcp-test",
+        version: "1",
+      },
+      { jsonSchemaValidator: createMcpSchemaValidation() },
+    );
     const [clientTransport, serverTransport] =
       InMemoryTransport.createLinkedPair();
     try {
@@ -258,7 +344,7 @@ it.each([
       });
 
       expect(called.isError).toBe(true);
-      expect(called.structuredContent).toMatchObject({
+      expect(parseMcpToolError(called)).toMatchObject({
         error: {
           code: expectedCode,
           details: {

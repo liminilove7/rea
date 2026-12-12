@@ -1,40 +1,49 @@
-import type { BinaryTarget } from "../domain/binaryTarget.js";
+import { flagNames } from "../kernel/flagNames.js";
+import {
+  admitManagedProjection,
+  managedDecodeBudget,
+} from "../domain/managed/managedDecodeBudget.js";
+import type { BinaryTarget } from "../domain/binaryTargetTypes.js";
 import {
   managedArtifactInspectionSchema,
   type ManagedArtifactInspection,
   type ManagedParseIssue,
 } from "../domain/managed/managedArtifact.js";
 import {
+  managedCli32BitRequirement,
+  managedCliIsMixedClrNative,
   readManagedPeLayout,
   type ManagedCliHeader,
   type ManagedPeLayout,
-} from "./ManagedPeReader.js";
+} from "../domain/managed/managedPeReader.js";
 import {
   managedTableRowCounts,
+  unresolvedModuleMetadata,
   readManagedMetadataInventory,
   type ManagedMetadataInventory,
-  type ManagedResourceDirectory,
-} from "./ManagedMetadataInventory.js";
+  readManagedResourceDirectory,
+} from "../domain/managed/managedMetadataInventory.js";
 import {
   readManagedMetadataLayout,
   type ManagedMetadataLayout,
-} from "./ManagedMetadataLayout.js";
-import { ManagedReaderFailure } from "./ManagedReaderFailure.js";
+} from "../domain/managed/managedMetadataLayout.js";
+import { readTypeMemberListFacts } from "../domain/managed/managedTypeMemberLists.js";
+import {
+  ManagedReaderFailure,
+  isManagedCoverageGap,
+  managedMetadataFailureStatus,
+  type ManagedMetadataHeaderFacts,
+} from "../domain/managed/managedReaderFailure.js";
 
-const flagNames = (flags: number): string[] => {
-  const names: string[] = [];
-  for (const [mask, name] of [
-    [0x0000_0001, "il-only"],
-    [0x0000_0002, "32-bit-required"],
-    [0x0000_0004, "il-library"],
-    [0x0000_0008, "strong-name-signed"],
-    [0x0000_0010, "native-entry-point"],
-    [0x0001_0000, "track-debug-data"],
-    [0x0002_0000, "32-bit-preferred"],
-  ] as const)
-    if ((flags & mask) !== 0) names.push(name);
-  return names;
-};
+const CLI_FLAG_BITS = [
+  [0x0000_0001, "il-only"],
+  [0x0000_0002, "32-bit-required"],
+  [0x0000_0004, "il-library"],
+  [0x0000_0008, "strong-name-signed"],
+  [0x0000_0010, "native-entry-point"],
+  [0x0001_0000, "track-debug-data"],
+  [0x0002_0000, "32-bit-preferred"],
+] as const;
 
 const cliProjection = (
   cli: ManagedCliHeader,
@@ -43,7 +52,7 @@ const cliProjection = (
   header_size: cli.headerSize,
   runtime_version: `${String(cli.runtimeMajor)}.${String(cli.runtimeMinor)}`,
   flags: cli.flags,
-  flag_names: flagNames(cli.flags),
+  flag_names: flagNames(cli.flags, CLI_FLAG_BITS),
   entry_point:
     cli.entryPoint === 0
       ? { kind: "none", value: null }
@@ -93,61 +102,82 @@ const base = (
   pe: peProjection(layout),
 });
 
+const unreadInventory = (
+  status: "absent" | "malformed" | "partial",
+  header: ManagedMetadataHeaderFacts | null = null,
+) => ({
+  metadata: {
+    status,
+    version: header?.version ?? null,
+    stream_names: header === null ? [] : [...header.streamNames],
+    table_row_counts: {},
+  },
+  module: null,
+  assembly: null,
+  target_frameworks: [],
+  references: [],
+  resources: [],
+  attributes: [],
+});
+
 const unavailableResult = (
   target: BinaryTarget,
   bytes: Buffer,
   layout: ManagedPeLayout,
 ): ManagedArtifactInspection => {
-  const malformed = layout.cliDirectoryPresent;
+  const malformed = layout.cliDirectoryState !== "absent";
   const issues = layout.cliIssue === null ? [] : [layout.cliIssue];
-  const limitations = malformed
-    ? [
-        "The PE declares a CLI directory, but its CLI header could not be admitted.",
-      ]
-    : [
-        "The PE has no CLI data directory; managed metadata and CIL are unavailable.",
-      ];
-  return managedArtifactInspectionSchema.parse({
-    ...base(target, bytes, layout),
-    classification: {
-      status: malformed ? "malformed" : "not-managed",
-      container: "pe",
-      runtime_family: "unknown",
-      implementation: malformed ? "unknown" : "not-managed",
-      managed_architecture: "unknown",
-      evidence: [
-        {
-          code: malformed ? "cli-directory-malformed" : "cli-directory-absent",
-          detail: limitations[0],
-          file_offset: layout.cliIssue?.offset ?? null,
-        },
-      ],
-    },
-    metadata: {
-      status: malformed ? "malformed" : "absent",
-      version: null,
-      stream_names: [],
-      table_row_counts: {},
-    },
-    module: null,
-    assembly: null,
-    target_frameworks: [],
-    references: [],
-    resources: [],
-    attributes: [],
-    coverage: {
-      state: malformed ? "partial" : "unavailable",
-      issues,
-    },
-    limitations,
-  });
+  const limitation =
+    layout.cliDirectoryState === "unreadable"
+      ? (layout.cliIssue?.detail ?? "The PE CLI directory could not be read.")
+      : malformed
+        ? "The PE declares a CLI directory, but its CLI header could not be admitted."
+        : "The PE has no CLI data directory; managed metadata and CIL are unavailable.";
+  return managedArtifactInspectionSchema.parse(
+    admitManagedProjection({
+      ...base(target, bytes, layout),
+      classification: {
+        status: malformed ? "malformed" : "not-managed",
+        container: "pe",
+        runtime_family: "unknown",
+        implementation: malformed ? "unknown" : "not-managed",
+        managed_architecture: "unknown",
+        evidence: [
+          {
+            code: malformed
+              ? "cli-directory-malformed"
+              : "cli-directory-absent",
+            detail: limitation,
+            file_offset: layout.cliIssue?.offset ?? null,
+          },
+        ],
+      },
+      ...unreadInventory(malformed ? "malformed" : "absent"),
+      coverage: {
+        state: malformed ? "partial" : "unavailable",
+        issues,
+      },
+      limitations: [limitation],
+    }),
+  );
 };
 
 interface RuntimeClassificationInput {
   readonly layout: ManagedPeLayout;
+  /** The layout's CLI header, which a managed classification requires. */
+  readonly cli: ManagedCliHeader;
   readonly metadata: ManagedMetadataLayout;
   readonly inventory: ManagedMetadataInventory;
 }
+
+const runtimeFamilyFromCliHeader = (
+  cli: ManagedCliHeader | null,
+): ManagedArtifactInspection["classification"]["runtime_family"] =>
+  cli?.readyToRunSignature === true
+    ? "modern-dotnet"
+    : cli !== null && managedCliIsMixedClrNative(cli)
+      ? "mixed-clr-native"
+      : "unknown";
 
 const runtimeFamilyFor = (
   cli: ManagedCliHeader,
@@ -169,9 +199,57 @@ const runtimeFamilyFor = (
   const hasUnity = inventory.referenceNames.some(
     (name) => name === "UnityEngine" || name.startsWith("UnityEngine."),
   );
+  const hasFrameworkTarget = frameworks.some((value) =>
+    value.startsWith(".NETFramework,"),
+  );
+  const hasModernTarget = frameworks.some((value) =>
+    value.startsWith(".NETCoreApp,"),
+  );
+  const hasStandardTarget = frameworks.some((value) =>
+    value.startsWith(".NETStandard,"),
+  );
+  if (cli.readyToRunSignature)
+    evidence.push({
+      code: "ready-to-run-signature-observed",
+      detail: "The managed native header has the ReadyToRun signature.",
+      file_offset: layout.rvaToOffset(
+        cli.managedNativeHeader.rva,
+        4,
+        "cli.managed-native-header",
+      ),
+    });
+  if (hasUnity)
+    evidence.push({
+      code: "unity-reference-observed",
+      detail:
+        "The admitted AssemblyRef table contains a UnityEngine reference.",
+      file_offset: metadata.table(35)?.offset ?? null,
+    });
+  if (hasFrameworkTarget)
+    evidence.push({
+      code: "target-framework-observed",
+      detail:
+        "An assembly-level TargetFrameworkAttribute names .NET Framework.",
+      file_offset: metadata.table(12)?.offset ?? null,
+    });
+  if (hasModernTarget)
+    evidence.push({
+      code: "target-framework-observed",
+      detail: "An assembly-level TargetFrameworkAttribute names modern .NET.",
+      file_offset: metadata.table(12)?.offset ?? null,
+    });
+  if (hasStandardTarget)
+    evidence.push({
+      code: "target-framework-observed",
+      detail:
+        "An assembly-level TargetFrameworkAttribute names .NET Standard, an API specification that does not identify a runtime family.",
+      file_offset: metadata.table(12)?.offset ?? null,
+    });
   let runtimeFamily: ManagedArtifactInspection["classification"]["runtime_family"] =
     "unknown";
-  if ((cli.flags & 1) === 0) {
+  if (cli.readyToRunSignature) {
+    runtimeFamily = "modern-dotnet";
+  } else if (runtimeFamilyFromCliHeader(cli) === "mixed-clr-native") {
     runtimeFamily = "mixed-clr-native";
     evidence.push({
       code: "cli-il-only-clear",
@@ -181,43 +259,10 @@ const runtimeFamilyFor = (
     });
   } else if (hasUnity) {
     runtimeFamily = "unity-mono";
-    evidence.push({
-      code: "unity-reference-observed",
-      detail:
-        "The admitted AssemblyRef table contains a UnityEngine reference.",
-      file_offset: metadata.table(35)?.offset ?? null,
-    });
-  } else if (frameworks.some((value) => value.startsWith(".NETFramework,"))) {
+  } else if (hasFrameworkTarget) {
     runtimeFamily = "dotnet-framework";
-    evidence.push({
-      code: "target-framework-observed",
-      detail:
-        "An assembly-level TargetFrameworkAttribute names .NET Framework.",
-      file_offset: metadata.table(12)?.offset ?? null,
-    });
-  } else if (
-    frameworks.some(
-      (value) =>
-        value.startsWith(".NETCoreApp,") || value.startsWith(".NETStandard,"),
-    ) ||
-    cli.readyToRunSignature
-  ) {
+  } else if (hasModernTarget) {
     runtimeFamily = "modern-dotnet";
-    evidence.push({
-      code: cli.readyToRunSignature
-        ? "ready-to-run-signature-observed"
-        : "target-framework-observed",
-      detail: cli.readyToRunSignature
-        ? "The managed native header has the ReadyToRun signature."
-        : "An assembly-level TargetFrameworkAttribute names modern .NET.",
-      file_offset: cli.readyToRunSignature
-        ? layout.rvaToOffset(
-            cli.managedNativeHeader.rva,
-            4,
-            "cli.managed-native-header",
-          )
-        : (metadata.table(12)?.offset ?? null),
-    });
   }
   return { runtime_family: runtimeFamily, evidence };
 };
@@ -226,8 +271,8 @@ const implementationFor = (
   cli: ManagedCliHeader,
   metadata: ManagedMetadataLayout,
 ): ManagedArtifactInspection["classification"]["implementation"] => {
-  if ((cli.flags & 1) === 0) return "cpp-cli-mixed";
   if (cli.readyToRunSignature) return "cil-and-ready-to-run";
+  if ((cli.flags & 1) === 0) return "cpp-cli-mixed";
   return (metadata.rowCounts[6] ?? 0) === 0 ? "metadata-only" : "cil";
 };
 
@@ -237,21 +282,20 @@ const managedArchitectureFor = (
 ): ManagedArtifactInspection["classification"]["managed_architecture"] => {
   if (layout.architecture !== "x86" || (cli.flags & 1) === 0)
     return layout.architecture;
-  if ((cli.flags & 0x0000_0002) !== 0) return "x86";
-  if ((cli.flags & 0x0002_0000) !== 0) return "anycpu-prefer-32";
-  return "anycpu";
+  const requirement = managedCli32BitRequirement(cli.flags);
+  if (requirement === "required") return "x86";
+  return requirement === "preferred" ? "anycpu-prefer-32" : "anycpu";
 };
 
 const runtimeClassification = ({
   layout,
+  cli,
   metadata,
   inventory,
 }: RuntimeClassificationInput): Pick<
   ManagedArtifactInspection["classification"],
   "runtime_family" | "implementation" | "managed_architecture" | "evidence"
 > => {
-  const cli = layout.cli;
-  if (cli === null) throw new TypeError("Managed classification requires CLI");
   const { runtime_family: runtimeFamily, evidence } = runtimeFamilyFor(
     cli,
     inventory,
@@ -273,81 +317,49 @@ const runtimeClassification = ({
   };
 };
 
-interface PartialMetadataContext {
-  readonly target: BinaryTarget;
-  readonly bytes: Buffer;
-  readonly layout: ManagedPeLayout;
-  readonly issue: ManagedParseIssue;
-}
-
-const partialMetadataResult = ({
-  target,
-  bytes,
-  layout,
-  issue,
-}: PartialMetadataContext): ManagedArtifactInspection => ({
-  ...base(target, bytes, layout),
-  classification: {
-    status: "malformed",
-    container: "pe",
-    runtime_family:
-      (layout.cli?.flags ?? 1) & 1 ? "unknown" : "mixed-clr-native",
-    implementation: "unknown",
-    managed_architecture: "unknown",
-    evidence: [
-      {
-        code: "metadata-not-admitted",
-        detail: issue.detail,
-        file_offset: issue.offset,
-      },
-    ],
-  },
-  metadata: {
-    status: "malformed",
-    version: null,
-    stream_names: [],
-    table_row_counts: {},
-  },
-  module: null,
-  assembly: null,
-  target_frameworks: [],
-  references: [],
-  resources: [],
-  attributes: [],
-  coverage: { state: "partial", issues: [issue] },
-  limitations: [
-    "CLI metadata could not be read because the PE/CLI structure is malformed or unsupported.",
-  ],
-});
-
-const mapResources = (
+const partialMetadataResult = (
+  cause: unknown,
+  target: BinaryTarget,
   bytes: Buffer,
   layout: ManagedPeLayout,
-  issues: ManagedParseIssue[],
-): ManagedResourceDirectory | null => {
-  const resources = layout.cli?.resources;
-  if (resources === undefined || (resources.rva === 0 && resources.size === 0))
-    return null;
-  try {
-    return {
-      offset: layout.rvaToOffset(
-        resources.rva,
-        resources.size,
-        "cli.resources",
-      ),
-      size: resources.size,
-    };
-  } catch (cause: unknown) {
-    if (!(cause instanceof ManagedReaderFailure)) throw cause;
-    issues.push(cause.issue);
-    return null;
-  }
+): ManagedArtifactInspection => {
+  if (!(cause instanceof ManagedReaderFailure)) throw cause;
+  const { issue, metadataHeader } = cause;
+  const status = managedMetadataFailureStatus(issue);
+  const result: ManagedArtifactInspection = {
+    ...base(target, bytes, layout),
+    classification: {
+      status: status === "partial" ? "managed" : "malformed",
+      container: "pe",
+      runtime_family: runtimeFamilyFromCliHeader(layout.cli),
+      implementation: "unknown",
+      managed_architecture: "unknown",
+      evidence: [
+        {
+          code: "metadata-not-admitted",
+          detail: issue.detail,
+          file_offset: issue.offset,
+        },
+      ],
+    },
+    ...unreadInventory(status, metadataHeader),
+    coverage: { state: "partial", issues: [issue] },
+    limitations: [
+      isManagedCoverageGap(issue.code)
+        ? issue.detail
+        : issue.code === "resource-limit"
+          ? "CLI metadata inspection stopped at its representation budget; omitted facts are unknown."
+          : "CLI metadata could not be read because the PE/CLI structure is malformed.",
+    ],
+  };
+  return managedArtifactInspectionSchema.parse(admitManagedProjection(result));
 };
 
 /** Inspect PE/CLI identity directly from local bytes without CLR loading. */
 export const inspectManagedArtifactBytes = (
   bytes: Buffer,
   target: BinaryTarget,
+  maxRepresentationBytes?: number,
 ): ManagedArtifactInspection => {
   const layout = readManagedPeLayout(bytes);
   if (layout.cli === null) return unavailableResult(target, bytes, layout);
@@ -363,57 +375,65 @@ export const inspectManagedArtifactBytes = (
       bytes,
       metadataOffset,
       cli.metadata.size,
+      maxRepresentationBytes,
     );
   } catch (cause: unknown) {
-    if (!(cause instanceof ManagedReaderFailure)) throw cause;
-    return managedArtifactInspectionSchema.parse(
-      partialMetadataResult({
-        target,
-        bytes,
-        layout,
-        issue: cause.issue,
-      }),
-    );
+    return partialMetadataResult(cause, target, bytes, layout);
   }
   const resourceIssues: ManagedParseIssue[] = [];
-  const resourceDirectory = mapResources(bytes, layout, resourceIssues);
-  const inventory = readManagedMetadataInventory(
-    bytes,
-    metadata,
-    resourceDirectory,
+  const resourceDirectory = readManagedResourceDirectory(
+    layout,
+    resourceIssues,
   );
-  const issues = [...resourceIssues, ...inventory.issues];
-  const limitations = [
-    ...(issues.length === 0
-      ? []
-      : [
-          "At least one metadata or resource item could not be read; coverage is partial.",
-        ]),
-    "Static inspection did not load the assembly, resolve dependencies through a CLR, decompile C#, or execute target code.",
-  ];
-  return managedArtifactInspectionSchema.parse({
-    ...base(target, bytes, layout),
-    classification: {
-      status: "managed",
-      container: "pe",
-      ...runtimeClassification({ layout, metadata, inventory }),
-    },
-    metadata: {
-      status: issues.length === 0 ? "complete" : "partial",
-      version: metadata.version,
-      stream_names: metadata.streamNames,
-      table_row_counts: managedTableRowCounts(metadata),
-    },
-    module: inventory.module,
-    assembly: inventory.assembly,
-    target_frameworks: inventory.targetFrameworks,
-    references: inventory.references,
-    resources: inventory.resources,
-    attributes: inventory.attributes,
-    coverage: {
-      state: issues.length === 0 ? "complete" : "partial",
-      issues,
-    },
-    limitations,
-  });
+  try {
+    const memberLists = readTypeMemberListFacts(bytes, metadata);
+    const inventory = readManagedMetadataInventory(
+      bytes,
+      metadata,
+      resourceDirectory,
+      memberLists,
+    );
+    const issues = [...resourceIssues, ...inventory.issues];
+    const limitations = [
+      ...(issues.length === 0
+        ? []
+        : [
+            "At least one metadata or resource item could not be read; coverage is partial.",
+          ]),
+      "Static inspection did not load the assembly, resolve dependencies through a CLR, decompile C#, or execute target code.",
+    ];
+    return managedArtifactInspectionSchema.parse(
+      admitManagedProjection(
+        {
+          ...base(target, bytes, layout),
+          classification: {
+            status: "managed",
+            container: "pe",
+            ...runtimeClassification({ layout, cli, metadata, inventory }),
+          },
+          metadata: {
+            status: issues.length === 0 ? "complete" : "partial",
+            version: metadata.version,
+            stream_names: metadata.streamNames,
+            table_row_counts: managedTableRowCounts(metadata),
+            ...unresolvedModuleMetadata(inventory),
+          },
+          module: inventory.module,
+          assembly: inventory.assembly,
+          target_frameworks: inventory.targetFrameworks,
+          references: inventory.references,
+          resources: inventory.resources,
+          attributes: inventory.attributes,
+          coverage: {
+            state: issues.length === 0 ? "complete" : "partial",
+            issues,
+          },
+          limitations,
+        },
+        managedDecodeBudget(metadata),
+      ),
+    );
+  } catch (cause: unknown) {
+    return partialMetadataResult(cause, target, bytes, layout);
+  }
 };

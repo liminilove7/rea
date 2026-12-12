@@ -2,25 +2,39 @@ import { basename } from "node:path";
 import {
   createJavaScriptApplicationEdge,
   createJavaScriptApplicationNode,
-  type ApplicationGraphEvidence,
-  type ApplicationNode,
 } from "../javascript/javascriptApplicationGraph.js";
+import type { ApplicationGraphEvidence } from "../javascript/javascriptApplicationEvidenceSchemas.js";
+import type { ApplicationNode } from "../javascript/javascriptApplicationGraphSchemas.js";
 import { managedSourceCoverage } from "./managedApplicationGraphCoverage.js";
-import {
-  type ManagedMemberInspection,
-  type ManagedNativeBoundaryInspection,
+import type { Evidence } from "../evidence.js";
+import { managedTokenScopesMatch } from "./managedInspectionEvidence.js";
+import type {
+  ManagedArtifactInspection,
+  ManagedMemberInspection,
+  ManagedNativeBoundaryInspection,
 } from "./managedArtifact.js";
 import type {
   GraphBuildState,
   ParsedManagedGraphInput,
 } from "./managedApplicationGraph.js";
-import { moduleCoverageState } from "./managedApplicationGraphNodeCoverage.js";
 type ManagedMethod = ManagedMemberInspection["methods"][number];
 type ManagedField = ManagedMemberInspection["fields"][number];
 type ManagedType = ManagedMemberInspection["types"][number];
 type PinvokeImport = ManagedNativeBoundaryInspection["pinvoke_imports"][number];
 type NativeImplementation =
   ManagedNativeBoundaryInspection["native_implementations"][number];
+
+/**
+ * Display label for a metadata name. Metadata may hold an empty name; the
+ * graph then has no label, while the node's properties keep the source value.
+ */
+import {
+  managedModuleRow,
+  type ManagedModuleRow,
+} from "./managedModuleIdentity.js";
+
+const metadataLabel = (name: string | null): string | null =>
+  name === "" ? null : name;
 
 /** Options for a managed contains relationship edge. */
 export interface ContainsEdgeOptions {
@@ -44,7 +58,7 @@ export const addArtifactNode = (state: GraphBuildState): ApplicationNode => {
           format: "pe",
           source: "managed-application-graph",
         },
-        evidence: managedEvidence(state, "project-managed-artifact"),
+        evidence: projectedManagedEvidence(state, "project-managed-artifact"),
       },
     ],
   });
@@ -58,77 +72,89 @@ export const addArtifactIdentityNodes = (
   artifactNode: ApplicationNode,
   parsed: ParsedManagedGraphInput,
 ): void => {
-  const artifact = parsed.artifact?.result;
-  const artifactCoverage = managedSourceCoverage(
-    parsed.artifact?.result.coverage.state ?? "complete",
-  );
-  if (artifact?.assembly !== undefined && artifact.assembly !== null) {
-    const assembly = createJavaScriptApplicationNode({
+  const artifactInput = parsed.artifact;
+  if (artifactInput !== null && artifactInput.result.assembly !== null) {
+    const assemblyFacts = artifactInput.result.assembly;
+    const artifactEvidence = sourceManagedEvidence(
+      state,
+      artifactInput.evidence,
+      artifactInput.result.coverage.state,
+    );
+    const assembly = addManagedLocalNode(state, {
       kind: "managed-assembly",
-      identity: artifactLocalIdentity(
-        state.artifactSha256,
-        "managed-assembly",
-        artifact.assembly.token,
-      ),
-      observations: [
-        {
-          label: artifact.assembly.name,
-          properties: {
-            name: artifact.assembly.name,
-            version: artifact.assembly.version,
-            culture: artifact.assembly.culture,
-            public_key_kind: artifact.assembly.public_key.kind,
-          },
-          evidence: managedEvidence(
-            state,
-            "inspect_managed_artifact",
-            artifactCoverage,
-          ),
-        },
-      ],
+      namespace: "managed-assembly",
+      key: assemblyFacts.token,
+      label: assemblyFacts.name,
+      properties: {
+        name: assemblyFacts.name,
+        version: assemblyFacts.version,
+        culture: assemblyFacts.culture,
+        public_key_kind: assemblyFacts.public_key.kind,
+      },
+      evidence: artifactEvidence,
     });
-    state.nodes.push(assembly);
     addContainsEdge(state, artifactNode, assembly, {
       kind: "declares-managed-assembly",
-      coverage: artifactCoverage,
+      coverage: artifactEvidence.coverage,
     });
   }
-  const module =
-    artifact?.module ??
-    parsed.members?.result.module ??
-    parsed.boundaries?.result.module;
-  if (module !== undefined && module !== null) {
-    const moduleCoverage = managedSourceCoverage(moduleCoverageState(parsed));
-    const moduleNode = createJavaScriptApplicationNode({
+  const moduleSource = selectModuleSource(parsed);
+  if (moduleSource !== null) {
+    const { module } = moduleSource;
+    const moduleEvidence = sourceManagedEvidence(
+      state,
+      moduleSource.evidence,
+      moduleSource.coverageState,
+    );
+    const moduleNode = addManagedLocalNode(state, {
       kind: "managed-module",
-      identity: artifactLocalIdentity(
-        state.artifactSha256,
-        "managed-module",
-        module.mvid ?? module.token,
-      ),
-      observations: [
-        {
-          label: module.name,
-          properties: {
-            name: module.name,
-            mvid: module.mvid,
-            generation: module.generation,
-            token: module.token,
-          },
-          evidence: managedEvidence(
-            state,
-            "inspect_managed_artifact",
-            moduleCoverage,
-          ),
-        },
-      ],
+      namespace: "managed-module",
+      key: module.mvid?.toLowerCase() ?? module.token,
+      label: module.name,
+      properties: {
+        name: module.name,
+        mvid: module.mvid,
+        generation: module.generation,
+        token: module.token,
+      },
+      evidence: moduleEvidence,
     });
-    state.nodes.push(moduleNode);
     addContainsEdge(state, artifactNode, moduleNode, {
       kind: "declares-managed-module",
-      coverage: moduleCoverage,
+      coverage: moduleEvidence.coverage,
     });
   }
+};
+
+interface ManagedModuleSource {
+  readonly module: ManagedModuleRow;
+  readonly evidence: Evidence;
+  readonly coverageState: ManagedArtifactInspection["coverage"]["state"];
+}
+
+const selectModuleSource = (
+  parsed: ParsedManagedGraphInput,
+): ManagedModuleSource | null => {
+  const sources: ManagedModuleSource[] = [];
+  for (const source of [parsed.artifact, parsed.members, parsed.boundaries]) {
+    if (source === null) continue;
+    const module = managedModuleRow(source.result);
+    if (module !== null)
+      sources.push({
+        module,
+        evidence: source.evidence,
+        coverageState: source.result.coverage.state,
+      });
+  }
+  return (
+    sources.find(
+      ({ module }) => module.mvid !== null && module.name !== null,
+    ) ??
+    sources.find(({ module }) => module.mvid !== null) ??
+    sources.find(({ module }) => module.name !== null) ??
+    sources[0] ??
+    null
+  );
 };
 
 /** Add managed type, method, and field nodes from member evidence. */
@@ -136,151 +162,97 @@ export const addMemberNodes = (
   state: GraphBuildState,
   artifactNode: ApplicationNode,
   parsed: ParsedManagedGraphInput,
-) => {
-  const members = parsed.members?.result;
-  if (members === undefined) return { types: 0, methods: 0, fields: 0 };
+): void => {
+  const memberInput = parsed.members;
+  if (memberInput === null) return;
+  const members = memberInput.result;
   const { types, methods, fields } = members;
-  const typeCoverage = managedSourceCoverage(members.coverage.state);
-  const methodCoverage = managedSourceCoverage(members.coverage.state);
-  const fieldCoverage = managedSourceCoverage(members.coverage.state);
+  const sourceEvidence = sourceManagedEvidence(
+    state,
+    memberInput.evidence,
+    members.coverage.state,
+  );
   for (const type of types) {
-    const node = typeNode(state, type, typeCoverage);
-    state.nodes.push(node);
+    const node = addTypeNode(state, type, sourceEvidence);
     state.typeNodes.set(type.token, node);
     addContainsEdge(state, artifactNode, node, {
       kind: "declares-managed-type",
-      coverage: typeCoverage,
+      coverage: sourceEvidence.coverage,
     });
   }
-  for (const method of methods) {
-    const node = methodNode(state, method, methodCoverage);
-    state.nodes.push(node);
-    state.methodNodes.set(method.token, node);
+  const addMember = (
+    kind: "managed-method" | "managed-field",
+    member: ManagedMethod | ManagedField,
+    details: ApplicationNode["observations"][number]["properties"],
+  ): void => {
+    const node = addManagedLocalNode(state, {
+      kind,
+      namespace: `${kind}-token`,
+      key: member.token,
+      label:
+        member.declaring_type === null
+          ? member.name
+          : `${member.declaring_type}.${member.name}`,
+      properties: {
+        token: member.token,
+        declaring_type_token: member.declaring_type_token,
+        declaring_type: member.declaring_type,
+        name: member.name,
+        ...details,
+      },
+      evidence: sourceEvidence,
+    });
+    const nodes =
+      kind === "managed-method" ? state.methodNodes : state.fieldNodes;
+    nodes.set(member.token, node);
     const owner =
-      method.declaring_type_token === null
+      member.declaring_type_token === null
         ? artifactNode
-        : (state.typeNodes.get(method.declaring_type_token) ?? artifactNode);
+        : (state.typeNodes.get(member.declaring_type_token) ?? artifactNode);
     addContainsEdge(state, owner, node, {
-      kind: "declares-managed-method",
-      coverage: methodCoverage,
+      kind: `declares-${kind}`,
+      coverage: sourceEvidence.coverage,
+    });
+  };
+  for (const method of methods) {
+    addMember("managed-method", method, {
+      rva: method.rva,
+      signature_sha256: method.signature.raw_sha256,
+      signature_status: method.signature.parse_status,
+      body_status: method.body.status,
+      normalized_il_sha256: method.body.normalized_il_sha256,
+      il_size: method.body.il_size,
     });
   }
   for (const field of fields) {
-    const node = fieldNode(state, field, fieldCoverage);
-    state.nodes.push(node);
-    state.fieldNodes.set(field.token, node);
-    const owner =
-      field.declaring_type_token === null
-        ? artifactNode
-        : (state.typeNodes.get(field.declaring_type_token) ?? artifactNode);
-    addContainsEdge(state, owner, node, {
-      kind: "declares-managed-field",
-      coverage: fieldCoverage,
+    addMember("managed-field", field, {
+      flags: field.flags,
+      signature_sha256: field.signature.raw_sha256,
+      signature_status: field.signature.parse_status,
     });
   }
-  return {
-    types: types.length,
-    methods: methods.length,
-    fields: fields.length,
-  };
 };
 
 /** Build a managed type application node. */
-const typeNode = (
+const addTypeNode = (
   state: GraphBuildState,
   type: ManagedType,
-  coverage: ApplicationGraphEvidence["coverage"],
+  evidence: ApplicationGraphEvidence,
 ): ApplicationNode =>
-  createJavaScriptApplicationNode({
+  addManagedLocalNode(state, {
     kind: "managed-type",
-    identity: artifactLocalIdentity(
-      state.artifactSha256,
-      "managed-type-token",
-      type.token,
-    ),
-    observations: [
-      {
-        label: type.full_name,
-        properties: {
-          token: type.token,
-          namespace: type.namespace,
-          name: type.name,
-          full_name: type.full_name,
-          flags: type.flags,
-          extends_token: type.extends_token,
-        },
-        evidence: managedEvidence(state, "inspect_managed_members", coverage),
-      },
-    ],
-  });
-
-/** Build a managed method application node. */
-const methodNode = (
-  state: GraphBuildState,
-  method: ManagedMethod,
-  coverage: ApplicationGraphEvidence["coverage"],
-): ApplicationNode =>
-  createJavaScriptApplicationNode({
-    kind: "managed-method",
-    identity: artifactLocalIdentity(
-      state.artifactSha256,
-      "managed-method-token",
-      method.token,
-    ),
-    observations: [
-      {
-        label:
-          method.declaring_type === null
-            ? method.name
-            : `${method.declaring_type}.${method.name}`,
-        properties: {
-          token: method.token,
-          declaring_type_token: method.declaring_type_token,
-          declaring_type: method.declaring_type,
-          name: method.name,
-          rva: method.rva,
-          signature_sha256: method.signature.raw_sha256,
-          signature_status: method.signature.parse_status,
-          body_status: method.body.status,
-          normalized_il_sha256: method.body.normalized_il_sha256,
-          il_size: method.body.il_size,
-        },
-        evidence: managedEvidence(state, "inspect_managed_members", coverage),
-      },
-    ],
-  });
-
-/** Build a managed field application node. */
-const fieldNode = (
-  state: GraphBuildState,
-  field: ManagedField,
-  coverage: ApplicationGraphEvidence["coverage"],
-): ApplicationNode =>
-  createJavaScriptApplicationNode({
-    kind: "managed-field",
-    identity: artifactLocalIdentity(
-      state.artifactSha256,
-      "managed-field-token",
-      field.token,
-    ),
-    observations: [
-      {
-        label:
-          field.declaring_type === null
-            ? field.name
-            : `${field.declaring_type}.${field.name}`,
-        properties: {
-          token: field.token,
-          declaring_type_token: field.declaring_type_token,
-          declaring_type: field.declaring_type,
-          name: field.name,
-          flags: field.flags,
-          signature_sha256: field.signature.raw_sha256,
-          signature_status: field.signature.parse_status,
-        },
-        evidence: managedEvidence(state, "inspect_managed_members", coverage),
-      },
-    ],
+    namespace: "managed-type-token",
+    key: type.token,
+    label: type.full_name,
+    properties: {
+      token: type.token,
+      namespace: type.namespace,
+      name: type.name,
+      full_name: type.full_name,
+      flags: type.flags,
+      extends_token: type.extends_token,
+    },
+    evidence,
   });
 
 /** Add P/Invoke import and native implementation boundary nodes. */
@@ -288,23 +260,38 @@ export const addBoundaryNodes = (
   state: GraphBuildState,
   artifactNode: ApplicationNode,
   parsed: ParsedManagedGraphInput,
-) => {
-  const boundaries = parsed.boundaries?.result;
-  if (boundaries === undefined)
-    return { pinvoke_imports: 0, native_implementations: 0 };
+): void => {
+  const boundaryInput = parsed.boundaries;
+  if (boundaryInput === null) return;
+  const boundaries = boundaryInput.result;
   const { pinvoke_imports: pinvokes, native_implementations: implementations } =
     boundaries;
   const pinvokeCoverage = managedSourceCoverage(boundaries.coverage.state);
   const implementationCoverage = managedSourceCoverage(
     boundaries.coverage.state,
   );
+  const sourceEvidence = sourceManagedEvidence(
+    state,
+    boundaryInput.evidence,
+    boundaries.coverage.state,
+  );
+  const canJoinMemberTokens =
+    parsed.members !== null &&
+    managedTokenScopesMatch(
+      parsed.members.result.identity_scope.requires_mvid,
+      boundaries.identity_scope.requires_mvid,
+    );
   for (const pinvoke of pinvokes) {
-    const node = pinvokeNode(state, pinvoke, pinvokeCoverage);
-    state.nodes.push(node);
-    const owner =
-      pinvoke.member_token === null
-        ? artifactNode
-        : (state.methodNodes.get(pinvoke.member_token) ?? artifactNode);
+    const node = addPinvokeNode(state, pinvoke, sourceEvidence);
+    const method =
+      pinvoke.member_token === null || !canJoinMemberTokens
+        ? undefined
+        : state.methodNodes.get(pinvoke.member_token);
+    const memberEvidence =
+      method === undefined || parsed.members === null
+        ? undefined
+        : parsed.members.evidence;
+    const owner = method ?? artifactNode;
     state.edges.push(
       createJavaScriptApplicationEdge({
         source_node_id: owner.node_id,
@@ -315,101 +302,78 @@ export const addBoundaryNodes = (
           import_name: pinvoke.import_name,
           import_scope_name: pinvoke.import_scope_name,
         },
-        evidence: managedEvidence(
+        evidence: pinvokeAssociationEvidence(
           state,
-          "inspect_managed_native_boundaries",
+          boundaryInput.evidence,
           pinvokeCoverage,
+          memberEvidence,
         ),
       }),
     );
   }
   for (const implementation of implementations) {
-    const node = nativeImplementationNode(
+    const node = addNativeImplementationNode(
       state,
       implementation,
-      implementationCoverage,
+      sourceEvidence,
     );
-    state.nodes.push(node);
-    const owner = state.methodNodes.get(implementation.token) ?? artifactNode;
+    const owner =
+      (canJoinMemberTokens
+        ? state.methodNodes.get(implementation.token)
+        : undefined) ?? artifactNode;
     addContainsEdge(state, owner, node, {
       kind: "declares-managed-native-implementation",
       coverage: implementationCoverage,
     });
   }
-  return {
-    pinvoke_imports: pinvokes.length,
-    native_implementations: implementations.length,
-  };
 };
 
 /** Build a managed P/Invoke import application node. */
-const pinvokeNode = (
+const addPinvokeNode = (
   state: GraphBuildState,
   pinvoke: PinvokeImport,
-  coverage: ApplicationGraphEvidence["coverage"],
+  evidence: ApplicationGraphEvidence,
 ): ApplicationNode =>
-  createJavaScriptApplicationNode({
+  addManagedLocalNode(state, {
     kind: "managed-pinvoke-import",
-    identity: artifactLocalIdentity(
-      state.artifactSha256,
-      "managed-pinvoke-token",
-      pinvoke.token,
-    ),
-    observations: [
-      {
-        label: pinvoke.import_name,
-        properties: {
-          token: pinvoke.token,
-          member_token: pinvoke.member_token,
-          member_name: pinvoke.member_name,
-          import_name: pinvoke.import_name,
-          import_scope_name: pinvoke.import_scope_name,
-          char_set: pinvoke.char_set,
-          call_convention: pinvoke.call_convention,
-          verification: pinvoke.verification,
-        },
-        evidence: managedEvidence(
-          state,
-          "inspect_managed_native_boundaries",
-          coverage,
-        ),
-      },
-    ],
+    namespace: "managed-pinvoke-token",
+    key: pinvoke.token,
+    label: pinvoke.import_name,
+    properties: {
+      token: pinvoke.token,
+      member_token: pinvoke.member_token,
+      member_name: pinvoke.member_name,
+      import_name: pinvoke.import_name,
+      import_scope_name: pinvoke.import_scope_name,
+      char_set: pinvoke.char_set,
+      call_convention: pinvoke.call_convention,
+      verification: pinvoke.verification,
+    },
+    evidence,
   });
 
 /** Build a managed native implementation application node. */
-const nativeImplementationNode = (
+const addNativeImplementationNode = (
   state: GraphBuildState,
   implementation: NativeImplementation,
-  coverage: ApplicationGraphEvidence["coverage"],
+  evidence: ApplicationGraphEvidence,
 ): ApplicationNode =>
-  createJavaScriptApplicationNode({
+  addManagedLocalNode(state, {
     kind: "managed-native-implementation",
-    identity: artifactLocalIdentity(
-      state.artifactSha256,
-      "managed-native-implementation-token",
-      implementation.token,
-    ),
-    observations: [
-      {
-        label: implementation.name,
-        properties: {
-          token: implementation.token,
-          name: implementation.name,
-          rva: implementation.rva,
-          code_type: implementation.code_type,
-          managed_kind: implementation.managed_kind,
-          pinvoke_declared: implementation.pinvoke_declared,
-          boundary_kind: implementation.boundary_kind,
-          body_interpretation: implementation.body_interpretation,
-        },
-        evidence: managedEvidence(
-          state,
-          "inspect_managed_native_boundaries",
-          coverage,
-        ),
-      },
-    ],
+    namespace: "managed-native-implementation-token",
+    key: implementation.token,
+    label: implementation.name,
+    properties: {
+      token: implementation.token,
+      name: implementation.name,
+      rva: implementation.rva,
+      code_type: implementation.code_type,
+      managed_kind: implementation.managed_kind,
+      pinvoke_declared: implementation.pinvoke_declared,
+      boundary_kind: implementation.boundary_kind,
+      body_interpretation: implementation.body_interpretation,
+    },
+    evidence,
   });
 
 /** Add a contains relationship edge between two nodes. */
@@ -425,7 +389,7 @@ const addContainsEdge = (
       target_node_id: target.node_id,
       relation: "contains",
       properties: { kind: options.kind },
-      evidence: managedEvidence(
+      evidence: projectedManagedEvidence(
         state,
         "project-managed-contains",
         options.coverage,
@@ -434,26 +398,78 @@ const addContainsEdge = (
   );
 };
 
-/** Build an artifact-local key identity for a managed graph entity. */
-const artifactLocalIdentity = (
-  artifactSha256: string,
-  namespace: string,
-  key: string,
-) => ({
-  strategy: "artifact-local-key" as const,
-  stability: "artifact-version" as const,
-  artifact_sha256: artifactSha256,
-  namespace,
-  key,
-});
+/** Register one node and observation on a key scoped to this exact managed artifact. */
+const addManagedLocalNode = (
+  state: GraphBuildState,
+  {
+    kind,
+    namespace,
+    key,
+    label,
+    properties,
+    evidence,
+  }: {
+    readonly kind: ApplicationNode["kind"];
+    readonly namespace: string;
+    readonly key: string;
+    readonly label: string | null;
+    readonly properties: ApplicationNode["observations"][number]["properties"];
+    readonly evidence: ApplicationGraphEvidence;
+  },
+): ApplicationNode => {
+  const node = createJavaScriptApplicationNode({
+    kind,
+    identity: {
+      strategy: "artifact-local-key",
+      stability: "artifact-version",
+      artifact_sha256: state.artifactSha256,
+      namespace,
+      key,
+    },
+    observations: [{ label: metadataLabel(label), properties, evidence }],
+  });
+  state.nodes.push(node);
+  return node;
+};
 
 /** Build managed static-analysis evidence for a graph observation. */
-const managedEvidence = (
+export const sourceManagedEvidence = (
+  state: GraphBuildState,
+  source: Evidence,
+  coverageState: ManagedArtifactInspection["coverage"]["state"],
+): ApplicationGraphEvidence =>
+  createManagedEvidence(
+    state,
+    source.operation,
+    managedSourceCoverage(coverageState),
+    [source.evidence_id],
+  );
+
+const projectedManagedEvidence = (
   state: GraphBuildState,
   operation: string,
   coverage: ApplicationGraphEvidence["coverage"] = managedSourceCoverage(
     "complete",
   ),
+): ApplicationGraphEvidence =>
+  createManagedEvidence(state, operation, coverage, state.evidenceLinks);
+
+const pinvokeAssociationEvidence = (
+  state: GraphBuildState,
+  boundaryEvidence: Evidence,
+  coverage: ApplicationGraphEvidence["coverage"],
+  memberEvidence: Evidence | undefined,
+): ApplicationGraphEvidence =>
+  createManagedEvidence(state, boundaryEvidence.operation, coverage, [
+    boundaryEvidence.evidence_id,
+    ...(memberEvidence === undefined ? [] : [memberEvidence.evidence_id]),
+  ]);
+
+const createManagedEvidence = (
+  state: GraphBuildState,
+  operation: string,
+  coverage: ApplicationGraphEvidence["coverage"],
+  evidenceIds: readonly string[],
 ): ApplicationGraphEvidence => ({
   authority: "managed-static-analysis",
   state: "observed",
@@ -483,7 +499,7 @@ const managedEvidence = (
       : [
           "The source managed Evidence slice is incomplete; unreturned or unavailable items remain unobserved.",
         ],
-  evidence_ids: state.evidenceLinks,
+  evidence_ids: [...evidenceIds],
 });
 
 /** Sanitize an artifact path into a managed graph location. */

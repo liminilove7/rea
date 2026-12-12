@@ -1,4 +1,5 @@
 import { expect } from "vitest";
+import { analyzeJavaScriptSemantics } from "./javascriptSemanticAnalysis.js";
 
 import type {
   JavaScriptSemanticBinding,
@@ -16,6 +17,12 @@ export const bindingsNamed = (
   name: string,
 ): JavaScriptSemanticBinding[] =>
   ir.bindings.filter(({ name: candidate }) => candidate === name);
+
+export const bindingById = (
+  ir: JavaScriptSemanticIr,
+  bindingId: string,
+): JavaScriptSemanticBinding | undefined =>
+  ir.bindings.find(({ bindingId: candidate }) => candidate === bindingId);
 
 export const onlyBinding = (
   ir: JavaScriptSemanticIr,
@@ -36,6 +43,17 @@ export const onlyCallable = (ir: JavaScriptSemanticIr, name: string) => {
     throw new Error(`Expected one callable named ${name}`);
   return callables[0];
 };
+
+const returnedValue = (name: string, body: string) =>
+  onlyCallable(
+    analyzeJavaScriptSemantics(`export function ${name}() { ${body} }`),
+    name,
+  ).returnSites[0]?.value;
+
+export const resultValue = (body: string) => returnedValue("result", body);
+
+export const observedReturnValue = (body: string) =>
+  returnedValue("observe", body);
 
 export const topLevelBinding = (
   ir: JavaScriptSemanticIr,
@@ -59,3 +77,8 @@ export const origin = (binding: JavaScriptSemanticBinding) => {
     throw new Error(`Missing origin for ${binding.name}`);
   return value;
 };
+
+export const requestsFor = (body: string) =>
+  analyzeJavaScriptSemantics(
+    `import http from "node:http";\nimport https from "node:https";\nfunction f() { ${body}; }`,
+  ).requestOperations;

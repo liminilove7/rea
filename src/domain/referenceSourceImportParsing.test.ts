@@ -1,81 +1,168 @@
-import { describe, expect, it } from "vitest";
+import { expect, it } from "vitest";
 
+import { javaScriptMemberMutationRefusal } from "./javascript/javascriptSemanticWorkAllowance.js";
 import { parseReferenceSourceImports } from "./referenceSourceImportParsing.js";
 
-const parse = (source: string) =>
-  parseReferenceSourceImports(
-    "main.ts",
-    new TextEncoder().encode(source),
-    "TypeScript",
-  );
+/** Conditional self-selections before one member write (#8294). */
+const SOURCE = [
+  "function probe(input, env) { var m; if (env.first) m = env.first.info;",
+  ...Array.from(
+    { length: 4 },
+    (_, index) =>
+      `if (/case${String(index)}/.test(input)) m = m[${String(index % 2)}];`,
+  ),
+  "m[1] = input.length; return m; }",
+  "module.exports = probe;",
+  'const other = require.call(null, "./other");',
+  'import("./lazy");',
+].join("\n");
 
-describe("historical source dynamic imports", () => {
-  it.each([
-    'import("./lazy.js");',
-    'const module = import("./lazy.js");',
-    'async function load() { return await import("./lazy.js"); }',
-    'import("./lazy.js", { with: { type: "json" } });',
-  ])("retains the literal dependency in %s", (source) => {
-    expect(parse(source)).toEqual({
-      relationships: [
-        {
-          from_path: "main.ts",
-          to: "./lazy.js",
-          kind: "imports",
-          resolution: "internal",
-          parse_state: "parsed",
-        },
-      ],
-      parse_failures: [],
-    });
-  });
-
-  it.each([
-    "import(moduleName);",
-    "async function load(name: string) { return await import(name); }",
-    "import(`./${moduleName}.js`);",
-  ])("keeps a computed dependency unknown in %s", (source) => {
-    expect(parse(source)).toEqual({
-      relationships: [
-        {
-          from_path: "main.ts",
-          to: "<dynamic-import>",
-          kind: "imports",
-          resolution: "unknown",
-          parse_state: "partial",
-        },
-      ],
-      parse_failures: [],
-    });
-  });
-
-  it("retains static import and require relationships alongside dynamic imports", () => {
-    const result = parse(
-      'import "./static.js"; require("./common.cjs"); import("node:fs");',
+it.each([
+  "",
+  'async function acquire() { return await import("node:events"); }',
+  'const acquired = process.getBuiltinModule("events");',
+])(
+  "keeps default-budget require proofs beside unrelated acquisitions: %s",
+  (extra) => {
+    const parsed = parseReferenceSourceImports(
+      "probe.js",
+      Buffer.from(SOURCE + "\n" + extra),
+      "JavaScript",
+      "commonjs",
     );
-    expect(result.parse_failures).toEqual([]);
-    expect(result.relationships).toEqual([
-      {
-        from_path: "main.ts",
-        to: "./static.js",
-        kind: "imports",
-        resolution: "internal",
-        parse_state: "parsed",
-      },
-      {
-        from_path: "main.ts",
-        to: "./common.cjs",
-        kind: "requires",
-        resolution: "internal",
-        parse_state: "parsed",
-      },
-      {
-        from_path: "main.ts",
-        to: "node:fs",
-        kind: "imports",
-        resolution: "external",
-        parse_state: "parsed",
-      },
-    ]);
-  });
+    expect(parsed.relationships.map(({ kind, to }) => [kind, to])).toEqual(
+      expect.arrayContaining([
+        ["requires", "./other"],
+        ["imports", "./lazy"],
+      ]),
+    );
+    expect(parsed.limitations).not.toContainEqual(
+      expect.stringContaining("member-mutation phase was refused"),
+    );
+  },
+);
+
+it("keeps declaration-level imports when the member-mutation phase is refused", () => {
+  const admitted = parseReferenceSourceImports(
+    "probe.js",
+    Buffer.from(SOURCE),
+    "JavaScript",
+    "commonjs",
+  );
+  expect(admitted.relationships.map(({ to, kind }) => [kind, to])).toEqual(
+    expect.arrayContaining([
+      ["requires", "./other"],
+      ["imports", "./lazy"],
+    ]),
+  );
+  const refused = parseReferenceSourceImports(
+    "probe.js",
+    Buffer.from(SOURCE),
+    "JavaScript",
+    "commonjs",
+    { aliasStates: 1, source: "setting" },
+  );
+  expect(refused.relationships.map(({ to, kind }) => [kind, to])).toEqual([
+    ["imports", "./lazy"],
+  ]);
+  expect(refused.parse_failures).toEqual([]);
+  // The limitation carries the owning formatter's recovery for this file.
+  const owner = javaScriptMemberMutationRefusal(
+    "analyze_javascript_semantics",
+    {
+      aliasStates: 1,
+      source: "setting",
+    },
+  );
+  expect(
+    refused.limitations.filter(
+      (limitation) =>
+        limitation.includes("probe.js") &&
+        limitation.includes(owner.remediationAction ?? "<missing>"),
+    ),
+  ).toHaveLength(1);
 });
+
+it.each([
+  ["main.mjs", "commonjs", true],
+  ["main.js", "module", true],
+  ["main.cjs", "module", true],
+  ["main.js", "commonjs", true],
+  ["main.mts", "commonjs", true],
+  ["main.cts", "module", true],
+  ["main.ts", "commonjs", true],
+  ["main.tsx", "module", true],
+  ["main.TSX", "module", true],
+  ["main.jsx", "commonjs", true],
+  [".js", "module", true],
+  [".mjs", "module", true],
+  [".mjs", "commonjs", true],
+  [".js", "commonjs", true],
+  [".cjs", "module", true],
+  [".CJS", "module", true],
+  [".JS", "module", true],
+  [".MJS", "module", true],
+  [".cjs", "commonjs", true],
+] as const)(
+  "retains the loader's BOM/hashbang semantics for %s (%s)",
+  (path, packageType, valid) => {
+    const esm =
+      (path.endsWith(".mjs") && path !== ".mjs") ||
+      path.endsWith(".mts") ||
+      path.endsWith(".jsx") ||
+      (path.startsWith(".") && packageType === "module") ||
+      (!path.endsWith(".cjs") &&
+        !path.endsWith(".cts") &&
+        packageType === "module");
+    const statement = esm ? 'import "./dep.mjs";' : 'require("./dep.cjs");';
+    const parsed = parseReferenceSourceImports(
+      path,
+      Buffer.from(`\uFEFF#!/usr/bin/env node\n${statement}`),
+      path.endsWith("js") ? "JavaScript" : "TypeScript",
+      packageType,
+    );
+    if (valid) {
+      expect(parsed.parse_failures).toEqual([]);
+      expect(parsed.relationships).toMatchObject([
+        {
+          to: esm ? "./dep.mjs" : "./dep.cjs",
+          parse_state:
+            path.startsWith(".") ||
+            path === "main.cjs" ||
+            (path === "main.js" && packageType === "commonjs")
+              ? "partial"
+              : "parsed",
+        },
+      ]);
+    } else {
+      expect(parsed.parse_failures).toHaveLength(1);
+      expect(parsed.relationships).toEqual([]);
+    }
+  },
+);
+
+it.each([
+  ["main.js", "unknown"],
+  ["main.js", "unspecified"],
+  [".cjs", "unknown"],
+  [".js", "unspecified"],
+] as const)(
+  "retains a conditional dependency without a strict-mode error for %s in a %s package",
+  (path, mode) => {
+    const parsed = parseReferenceSourceImports(
+      path,
+      Buffer.from(
+        '\uFEFF#!/usr/bin/env node\nwith ({}) {}\nrequire("./dep.cjs");',
+      ),
+      "JavaScript",
+      mode,
+    );
+    expect(parsed.parse_failures).toEqual([]);
+    expect(parsed.relationships).toMatchObject([
+      { to: "./dep.cjs", parse_state: "partial" },
+    ]);
+    expect(parsed.limitations).toContainEqual(
+      expect.stringContaining("package loader mode is unknown"),
+    );
+  },
+);

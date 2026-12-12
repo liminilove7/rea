@@ -1,12 +1,16 @@
+import { javascriptApplicationExampleCounts } from "./javascriptApplicationExampleCounts.js";
+import { unknownTarget } from "../../domain/targetIdentity.js";
 import { createEvidence } from "../../domain/evidence.js";
 import {
   createJavaScriptApplicationGraph,
   createJavaScriptApplicationNode,
+  createJavaScriptApplicationEdge,
 } from "../../domain/javascript/javascriptApplicationGraph.js";
 import { createWebTextArtifact } from "../../domain/webContentArtifact.js";
 import {
   createJavaScriptSemanticGraph,
   createJavaScriptSemanticGraphNode,
+  JavaScriptSemanticEvidenceContextRegistry,
 } from "../../domain/javascript/javascriptSemanticGraph.js";
 import { JAVASCRIPT_SEMANTIC_RELATION_FAMILIES } from "../../domain/javascript/javascriptSemanticGraphSchemas.js";
 
@@ -62,33 +66,73 @@ const asset = createJavaScriptApplicationNode({
     },
   ],
 });
+const root = createJavaScriptApplicationNode({
+  kind: "artifact",
+  identity: {
+    strategy: "content-digest",
+    stability: "global-exact",
+    sha256: applicationSha256,
+  },
+  observations: [
+    {
+      label: "artifact root",
+      properties: { format: "directory" },
+      evidence: {
+        ...graphEvidence,
+        artifact: {
+          available: true,
+          artifact_id: `art_${applicationSha256}`,
+          sha256: applicationSha256,
+        },
+        location: {
+          available: true,
+          value: { kind: "artifact-path", path: "artifact-root" },
+        },
+        extractor: { ...graphEvidence.extractor, operation: "inventory-root" },
+      },
+    },
+  ],
+});
 const graph = createJavaScriptApplicationGraph({
   schema: "JavaScriptApplicationGraph",
-  root_node_ids: [asset.node_id],
-  nodes: [asset],
-  edges: [],
+  root_node_ids: [root.node_id],
+  nodes: [asset, root],
+  edges: [
+    createJavaScriptApplicationEdge({
+      source_node_id: root.node_id,
+      target_node_id: asset.node_id,
+      relation: "contains",
+      properties: { path: "renderer.js" },
+      evidence: graphEvidence,
+    }),
+  ],
   coverage: completeCoverage,
   limitations: [],
 });
-const semanticNode = createJavaScriptSemanticGraphNode({
-  kind: "module",
-  identity: {
-    artifact_sha256: applicationSha256,
-    module_path: "renderer.js",
-    source_range: null,
-    role_key: "example-module",
+const evidenceContexts = new JavaScriptSemanticEvidenceContextRegistry();
+const semanticNode = createJavaScriptSemanticGraphNode(
+  {
+    kind: "module",
+    identity: {
+      artifact_sha256: applicationSha256,
+      module_path: "renderer.js",
+      source_range: null,
+      role_key: "example-module",
+    },
+    function_node_id: null,
+    application_node_ids: [asset.node_id],
+    label: "renderer.js",
+    properties: {},
+    evidence: graphEvidence,
   },
-  function_node_id: null,
-  application_node_ids: [asset.node_id],
-  label: "renderer.js",
-  properties: {},
-  evidence: graphEvidence,
-});
+  evidenceContexts,
+);
 const semanticGraph = createJavaScriptSemanticGraph({
   schema: "JavaScriptSemanticRelationGraph",
   root_artifact_sha256: applicationSha256,
   application_graph_id: graph.graph_id,
   root_node_ids: [semanticNode.node_id],
+  evidence_contexts: evidenceContexts.contexts,
   nodes: [semanticNode],
   relations: [],
   fingerprints: [],
@@ -110,7 +154,8 @@ const semanticGraph = createJavaScriptSemanticGraph({
   limitations: ["Semantic relations are unavailable in this minimal example."],
 });
 
-const staticEvidence = createEvidence(
+/** Minimal valid static application Evidence for graph workflow examples. */
+export const JAVASCRIPT_APPLICATION_EVIDENCE_EXAMPLE = createEvidence(
   { path: inputPath, sha256: applicationSha256, format: "directory" },
   {
     id: "rea-javascript-application",
@@ -127,43 +172,10 @@ const staticEvidence = createEvidence(
       root_artifact_sha256: applicationSha256,
       inventory_manifest_id: `agm_${"2".repeat(64)}`,
       inventory_graph_sha256: "3".repeat(64),
+      integrity_contradictions: [],
       graph,
       semantic_graph: semanticGraph,
-      summary: {
-        browser_windows: 0,
-        explicit_web_preferences: 0,
-        preload_entrypoints: 0,
-        context_bridge_apis: 0,
-        exposed_api_members: 0,
-        ipc: {
-          operations: 0,
-          literal_channels: 0,
-          dynamic_channel_operations: 0,
-          renderer_transmissions: 0,
-          renderer_listeners: 0,
-          main_handlers: 0,
-          paired_renderer_transmissions: 0,
-          ambiguous_renderer_transmissions: 0,
-          unpaired_literal_renderer_transmissions: 0,
-        },
-        sender_validation_observations: 0,
-        utility_processes: 0,
-        resolved_utility_entrypoints: 0,
-        native_addon_bindings: 0,
-        resolved_native_addon_bindings: 0,
-      },
-      statistics: {
-        relevant_files: 1,
-        nested_asar_containers: 0,
-        text_bytes_read: script.bytes,
-        invalid_utf8_files: 0,
-        parsed_javascript_files: 1,
-        visited_ast_nodes: 1,
-        findings: 0,
-        modules: 0,
-        parse_failures: 0,
-        truncated_scopes: 0,
-      },
+      ...javascriptApplicationExampleCounts(script.bytes, 7),
       limitations: [],
     },
     confidence: "derived",
@@ -171,11 +183,8 @@ const staticEvidence = createEvidence(
   },
 );
 
-/** Minimal valid static application Evidence for graph workflow examples. */
-export const JAVASCRIPT_APPLICATION_EVIDENCE_EXAMPLE = staticEvidence;
-
 const runtimeEvidence = createEvidence(
-  undefined,
+  unknownTarget("not-observed"),
   {
     id: "rea-cdp-electron",
     name: "REA Electron file-page CDP observation provider",
@@ -211,7 +220,11 @@ const runtimeEvidence = createEvidence(
       },
       completeness: browserCompleteness(),
       frames: [],
-      dom: { total_nodes: 0, nodes: [] },
+      dom: {
+        total_nodes: 0,
+        node_value_length_unit: "utf8-bytes",
+        nodes: [],
+      },
       scripts: {
         total: 1,
         items: [
@@ -238,7 +251,7 @@ const runtimeEvidence = createEvidence(
 
 /** Compact valid Evidence pair used by the public reconciliation contract. */
 export const JAVASCRIPT_RUNTIME_RECONCILIATION_EXAMPLE = {
-  static_layers: [{ analysis: staticEvidence }],
+  static_layers: [{ analysis: JAVASCRIPT_APPLICATION_EVIDENCE_EXAMPLE }],
   runtime_observations: [runtimeEvidence],
 };
 

@@ -6,6 +6,7 @@ import { expect, it, onTestFinished } from "vitest";
 
 import { toolContract } from "../../../src/contracts/toolContracts.js";
 import { connectLocalToolsMcp } from "../../fixtures/localToolsMcp.js";
+import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 
 it("observes a real Node Inspector and releases attachments after cancellation and failures", async () => {
@@ -28,7 +29,7 @@ it("observes a real Node Inspector and releases attachments after cancellation a
     stderr += chunk.toString();
   });
   const address = /ws:\/\/127\.0\.0\.1:\d+\/[^\s]+/u;
-  await expect.poll(() => stderr, { timeout: 5000 }).toMatch(address);
+  await expect.poll(() => stderr).toMatch(address);
   const socket = address.exec(stderr)?.[0];
   if (socket === undefined) throw new Error("Node omitted its Inspector URL");
   const endpoint = `http://127.0.0.1:${new URL(socket).port}`;
@@ -39,7 +40,7 @@ it("observes a real Node Inspector and releases attachments after cancellation a
   const targets = toolContract(
     "list_javascript_runtime_targets",
   ).outputSchema.parse(discovery.structuredContent);
-  const id = targets.result.targets[0]?.target_id;
+  const id = targets.normalized_result.targets[0]?.target_id;
   if (id === undefined) throw new Error("Node Inspector target was not listed");
   const request = {
     inspector_endpoint: endpoint,
@@ -50,7 +51,7 @@ it("observes a real Node Inspector and releases attachments after cancellation a
   const observation = toolContract(
     "observe_javascript_runtime",
   ).outputSchema.parse(observed.structuredContent);
-  expect(observation.result.scripts.items).toEqual(
+  expect(observation.normalized_result.scripts.items).toEqual(
     expect.arrayContaining([
       expect.objectContaining({
         location: expect.objectContaining({ file_path: fixture }),
@@ -62,7 +63,7 @@ it("observes a real Node Inspector and releases attachments after cancellation a
     target_id: "../missing-target",
   });
   expect(missing.isError).toBe(true);
-  expect(missing.structuredContent).toMatchObject({
+  expect(parseMcpToolError(missing)).toMatchObject({
     error: {
       code: "target_unavailable",
       message: expect.stringContaining("Refresh target discovery"),
@@ -90,19 +91,21 @@ it("observes a real Node Inspector and releases attachments after cancellation a
   const detachments = () => (stderr.match(/Debugger ending on/gu) ?? []).length;
   const before = attachments();
   const controller = new AbortController();
+  const observationMs = 10_000;
+  const started = performance.now();
   const cancelled = expect(
-    client.callTool(
-      {
-        name: "observe_javascript_runtime",
-        arguments: { ...request, observation_ms: 10_000 },
-      },
+    call(
+      "observe_javascript_runtime",
+      { ...request, observation_ms: observationMs },
       { signal: controller.signal },
     ),
   ).rejects.toThrow("cancel live observation");
-  await expect.poll(attachments, { timeout: 5000 }).toBe(before + 1);
+  await expect.poll(attachments).toBe(before + 1);
   controller.abort(new Error("cancel live observation"));
   await cancelled;
-  await expect.poll(detachments, { timeout: 5000 }).toBe(attachments());
+  await expect.poll(detachments).toBe(attachments());
+  // An ignored cancellation still detaches, but only when the window ends.
+  expect(performance.now() - started).toBeLessThan(observationMs);
   expect(child.exitCode).toBeNull();
   expect(child.signalCode).toBeNull();
   expect((await call("observe_javascript_runtime", request)).isError).not.toBe(
@@ -114,7 +117,7 @@ it("observes a real Node Inspector and releases attachments after cancellation a
     inspector_endpoint: endpoint,
   });
   expect(unreachable.isError).toBe(true);
-  expect(unreachable.structuredContent).toMatchObject({
+  expect(parseMcpToolError(unreachable)).toMatchObject({
     error: {
       code: "provider_unavailable",
       message: expect.stringContaining(
@@ -123,4 +126,4 @@ it("observes a real Node Inspector and releases attachments after cancellation a
       details: { reason: "endpoint_unreachable" },
     },
   });
-}, 30_000);
+});

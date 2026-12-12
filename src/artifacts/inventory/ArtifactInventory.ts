@@ -1,43 +1,71 @@
-import { realpath } from "node:fs/promises";
+import { absoluteCallerPath } from "../../filesystem/callerPath.js";
 
 import {
   artifactInventoryResultSchema,
   type ArtifactInventoryResult,
 } from "../../domain/artifactGraph.js";
-import { abortIfNeeded } from "../ArtifactHash.js";
-import { scanCanonicalArtifactInventory } from "./scanCanonical.js";
-import type {
-  ArtifactIntegrityPolicy,
-  ArtifactInventoryOptions,
-  ArtifactInventorySnapshot,
-} from "./types.js";
-
-export { scanCanonicalArtifactInventory } from "./scanCanonical.js";
-
-export type {
-  ArtifactIntegrityPolicy,
-  ArtifactInventoryOptions,
-  ArtifactInventorySnapshot,
-} from "./types.js";
+import {
+  scanCanonicalArtifactInventoryInScope,
+  scanCanonicalArtifactInventoryForExtractionInScope,
+} from "./scanCanonical.js";
+import type { ArtifactInventoryOptions } from "./types.js";
+import type { ArtifactInventorySnapshot } from "../../domain/artifactInventorySnapshot.js";
+import type { ArtifactEmbeddedFormatProbeFacts } from "../ArtifactEmbeddedFormatProbes.js";
+import {
+  abortIfNeeded,
+  resolveArtifactSourcePath,
+} from "../../resources/index.js";
 
 /** Inventory one local artifact and return every graph collection inline. */
 export const inventoryArtifact = async (
   inputPath: string,
-  options: {
-    readonly signal?: AbortSignal;
-    readonly integrity?: ArtifactIntegrityPolicy;
-  } = {},
+  options: ArtifactInventoryOptions,
 ): Promise<ArtifactInventoryResult> => {
-  const snapshot = await scanArtifactInventory(inputPath, options);
-  return artifactInventoryResultSchema.parse(snapshot);
+  const snapshot = await options.resourceScope.run(() =>
+    scanArtifactInventoryInScope(inputPath, options),
+  );
+  return artifactInventoryResultSchema.parse({
+    ...snapshot,
+    ...(options.readerLimits === undefined
+      ? {}
+      : { effective_limits: options.readerLimits }),
+  });
 };
 
-/** Scan an artifact once and retain the complete immutable graph for projection. */
-export const scanArtifactInventory = async (
+/** Inventory under an admission the caller already holds on its scope. */
+export const inventoryArtifactInScope = async (
   inputPath: string,
-  options: ArtifactInventoryOptions = {},
+  options: ArtifactInventoryOptions,
+): Promise<ArtifactInventoryResult> =>
+  artifactInventoryResultSchema.parse(
+    await scanArtifactInventoryInScope(inputPath, options),
+  );
+
+export const scanArtifactInventoryInScope = async (
+  inputPath: string,
+  options: ArtifactInventoryOptions,
 ): Promise<ArtifactInventorySnapshot> => {
   abortIfNeeded(options.signal);
-  const path = await realpath(inputPath);
-  return scanCanonicalArtifactInventory(path, options);
+  const path = await resolveArtifactSourcePath(inputPath);
+  return scanCanonicalArtifactInventoryInScope(
+    path,
+    options,
+    undefined,
+    absoluteCallerPath(options.selectedPath ?? inputPath),
+  );
+};
+
+export const scanArtifactInventoryForExtractionInScope = async (
+  inputPath: string,
+  options: ArtifactInventoryOptions,
+  probeFacts?: ArtifactEmbeddedFormatProbeFacts,
+) => {
+  abortIfNeeded(options.signal);
+  const path = await resolveArtifactSourcePath(inputPath);
+  return scanCanonicalArtifactInventoryForExtractionInScope(
+    path,
+    options,
+    probeFacts,
+    absoluteCallerPath(options.selectedPath ?? inputPath),
+  );
 };

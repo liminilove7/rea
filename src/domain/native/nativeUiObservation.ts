@@ -1,16 +1,30 @@
-import { createHash } from "node:crypto";
-
 import { z } from "zod";
 
+import {
+  NATIVE_UI_WAIT_STEP_MAX_MS,
+  nativeUiDeadlineField,
+} from "./nativeDeadlines.js";
+
 import { decodeCanonicalBase64 } from "../webScreenshot.js";
+import { readPngHeaderDimensions } from "../pngHeader.js";
+import { sha256Hex } from "../../kernel/sha256Hex.js";
 
 const scope = {
-  pid: z.number().int().positive(),
-  window_id: z.number().int().positive(),
-  screenshot: z.boolean().default(true),
-  accessibility: z.boolean().default(true),
+  pid: z.int().positive(),
+  window_id: z.int().positive(),
+  screenshot: z
+    .boolean()
+    .default(true)
+    .describe(
+      "Capture the selected window; screenshot or accessibility must be enabled.",
+    ),
+  accessibility: z
+    .boolean()
+    .default(true)
+    .describe(
+      "Read the selected window accessibility tree; screenshot or accessibility must be enabled.",
+    ),
   max_nodes: z
-    .number()
     .int()
     .positive()
     .safe()
@@ -18,6 +32,7 @@ const scope = {
     .describe(
       "Maximum accessibility nodes per capture; increase for large windows.",
     ),
+  native_ui_deadline_ms: nativeUiDeadlineField,
 };
 /** Opt-in passive observation binds one already-running process and window. */
 export const nativeUiObservationInputSchema = z.strictObject(scope);
@@ -29,27 +44,26 @@ export const nativeUiScenarioInputSchema = z.strictObject({
       z.discriminatedUnion("kind", [
         z.strictObject({
           kind: z.literal("click"),
-          path: z.array(z.number().int().nonnegative()).max(32),
+          path: z.array(z.int().nonnegative()).max(32),
         }),
         z.strictObject({
           kind: z.literal("scroll"),
-          path: z.array(z.number().int().nonnegative()).max(32),
+          path: z.array(z.int().nonnegative()).max(32),
           direction: z.enum(["increment", "decrement"]),
         }),
         z.strictObject({
           kind: z.literal("key-entry"),
-          path: z.array(z.number().int().nonnegative()).max(32),
+          path: z.array(z.int().nonnegative()).max(32),
           text: z.string(),
         }),
         z.strictObject({
           kind: z.literal("wait"),
           milliseconds: z
-            .number()
             .int()
             .min(0)
-            .max(180_000)
+            .max(NATIVE_UI_WAIT_STEP_MAX_MS)
             .describe(
-              "Wait duration in milliseconds, within the 180-second operation deadline.",
+              "Wait duration in milliseconds. One wait step stays capped at 180000 ms. This release has no runtime override for that step cap. The operation deadline is native_ui_deadline_ms (omitted means 180000).",
             ),
         }),
       ]),
@@ -64,19 +78,17 @@ const nativeUiScreenshotSchema = z
       .string()
       .min(4)
       .describe(
-        "Canonical base64 encoding of PNG bytes; the decoded bytes must have a PNG signature and IHDR chunk.",
+        "Canonical base64 encoding of PNG bytes; the decoded bytes must have a PNG signature and a valid IHDR chunk.",
       ),
     sha256: z
       .string()
       .regex(/^[a-f0-9]{64}$/u)
       .describe("SHA-256 digest of the decoded PNG bytes."),
     width: z
-      .number()
       .int()
       .positive()
       .describe("Must equal the width encoded in the PNG IHDR chunk."),
     height: z
-      .number()
       .int()
       .positive()
       .describe("Must equal the height encoded in the PNG IHDR chunk."),
@@ -90,16 +102,13 @@ const nativeUiScreenshotSchema = z
       });
       return;
     }
-    if (createHash("sha256").update(bytes).digest("hex") !== screenshot.sha256)
+    if (sha256Hex(bytes) !== screenshot.sha256)
       context.addIssue({
         code: "custom",
         message: "PNG screenshot digest mismatch",
       });
-    if (
-      bytes.byteLength < 24 ||
-      !bytes.subarray(0, 8).equals(PNG_SIGNATURE) ||
-      bytes.subarray(12, 16).toString("ascii") !== "IHDR"
-    ) {
+    const dimensions = readPngHeaderDimensions(bytes);
+    if (dimensions === undefined) {
       context.addIssue({
         code: "custom",
         message: "Screenshot bytes are not a PNG image",
@@ -107,8 +116,8 @@ const nativeUiScreenshotSchema = z
       return;
     }
     if (
-      bytes.readUInt32BE(16) !== screenshot.width ||
-      bytes.readUInt32BE(20) !== screenshot.height
+      dimensions.width !== screenshot.width ||
+      dimensions.height !== screenshot.height
     )
       context.addIssue({
         code: "custom",
@@ -116,24 +125,36 @@ const nativeUiScreenshotSchema = z
       });
   });
 
-const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-
 export const nativeUiSnapshotSchema = z.strictObject({
   window: z.strictObject({
-    pid: z.number().int().positive(),
-    window_id: z.number().int().positive(),
+    pid: z.int().positive(),
+    window_id: z.int().positive(),
     executable: z.string(),
     launch_time: z.number(),
     title: z.string(),
+    class_name: z.string().optional(),
   }),
   nodes: z.array(
     z.strictObject({
-      path: z.array(z.number().int().nonnegative()),
+      path: z.array(z.int().nonnegative()),
       role: z.string().nullable(),
       title: z.string().nullable(),
-      value: z.string().nullable(),
+      value: z.union([z.string(), z.number(), z.boolean()]).nullable(),
       actions: z.array(z.string()),
-      children_count: z.number().int().nonnegative().nullable(),
+      children_count: z.int().nonnegative().nullable(),
+      automation_id: z.string().nullable().optional(),
+      class_name: z.string().nullable().optional(),
+      control_id: z.int().nonnegative().nullable().optional(),
+      is_enabled: z.boolean().nullable().optional(),
+      bounds: z
+        .strictObject({
+          x: z.number(),
+          y: z.number(),
+          width: z.number().nonnegative(),
+          height: z.number().nonnegative(),
+        })
+        .nullable()
+        .optional(),
     }),
   ),
   truncated: z.boolean(),
@@ -145,7 +166,7 @@ export const nativeUiResultSchema = z.strictObject({
   initial: nativeUiSnapshotSchema,
   steps: z.array(
     z.strictObject({
-      index: z.number().int().nonnegative(),
+      index: z.int().nonnegative(),
       kind: z.string(),
       before: nativeUiSnapshotSchema,
       after: nativeUiSnapshotSchema.nullable(),
@@ -156,3 +177,5 @@ export const nativeUiResultSchema = z.strictObject({
   restore: z.literal("leave-as-is"),
   limitations: z.array(z.string()),
 });
+
+export type NativeUiObservationResult = z.infer<typeof nativeUiResultSchema>;

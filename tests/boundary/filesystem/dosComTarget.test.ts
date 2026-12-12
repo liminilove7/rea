@@ -11,13 +11,11 @@ describe("DOS COM admission", () => {
     const path = join(directory, "fixture.js");
     const bytes = Buffer.from("b83412c3", "hex");
     await writeFile(path, bytes);
-    const target = await parseBinaryTarget(
-      path,
-      directory,
-      "arm64",
-      undefined,
-      "dos-com",
-    );
+    const target = await parseBinaryTarget(path, {
+      cwd: directory,
+      hostArchitecture: "arm64",
+      loadSelection: { format: "dos-com" },
+    });
     expect(target).toMatchObject({
       ok: true,
       value: {
@@ -29,7 +27,7 @@ describe("DOS COM admission", () => {
         sha256: createHash("sha256").update(bytes).digest("hex"),
       },
     });
-    expect(await readFile(path)).toEqual(bytes);
+    expect(Buffer.compare(await readFile(path), bytes)).toBe(0);
     const detected = await parseBinaryTarget(path);
     expect(detected.ok && detected.value.format).not.toBe("dos-com");
   });
@@ -38,15 +36,42 @@ describe("DOS COM admission", () => {
     const path = join(directory, "fixture.com");
     await writeFile(path, Buffer.alloc(length));
     expect(
-      await parseBinaryTarget(path, directory, "x64", undefined, "dos-com"),
+      await parseBinaryTarget(path, {
+        cwd: directory,
+        hostArchitecture: "x64",
+        loadSelection: { format: "dos-com" },
+      }),
     ).toMatchObject({ ok: false, error: { _tag: "BinaryTargetError" } });
+  });
+  it.each([1, 0xff00])("admits the actual file extent %i", async (length) => {
+    const directory = await createTestTempDirectory("rea-com-target-");
+    const path = join(directory, "fixture.com");
+    const bytes = Buffer.alloc(length, 0xc3);
+    await writeFile(path, bytes);
+    const target = await parseBinaryTarget(path, {
+      cwd: directory,
+      hostArchitecture: "x64",
+      loadSelection: { format: "dos-com" },
+    });
+    if (!target.ok) throw target.error;
+    expect(target.value).toMatchObject({
+      format: "dos-com",
+      architecture: "x86",
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+    });
+    expect(Buffer.compare(await readFile(path), bytes)).toBe(0);
   });
   it("rejects contradictory target kind", async () => {
     const directory = await createTestTempDirectory("rea-com-target-");
     const path = join(directory, "fixture.com");
     await writeFile(path, Buffer.from("c3", "hex"));
     expect(
-      await parseBinaryTarget(path, directory, "x64", "database", "dos-com"),
+      await parseBinaryTarget(path, {
+        cwd: directory,
+        hostArchitecture: "x64",
+        targetKind: "database",
+        loadSelection: { format: "dos-com" },
+      }),
     ).toMatchObject({ ok: false, error: { _tag: "BinaryTargetError" } });
   });
 });

@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import {
   analysisProfileSchema,
-  analysisProfilesEqual,
   createAnalysisProfile,
 } from "./analysisProfile.js";
 import type { JsonValue } from "./jsonValue.js";
@@ -14,20 +13,6 @@ const PROVIDER = {
 } as const;
 
 describe("analysis profile commitments", () => {
-  it("canonicalizes parameter key order and validates its digest", () => {
-    const first = createAnalysisProfile(PROVIDER, {
-      architecture: "arm64",
-      analyzers: { strings: true, functions: true },
-    });
-    const reordered = createAnalysisProfile(PROVIDER, {
-      analyzers: { functions: true, strings: true },
-      architecture: "arm64",
-    });
-    expect(reordered.digest).toBe(first.digest);
-    expect(analysisProfilesEqual(first, reordered)).toBe(true);
-    expect(analysisProfileSchema.parse(first)).toEqual(first);
-  });
-
   it("separates provider builds and semantic parameters", () => {
     const baseline = createAnalysisProfile(PROVIDER, { loader: "default" });
     const changedBuild = createAnalysisProfile(
@@ -43,7 +28,7 @@ describe("analysis profile commitments", () => {
     ).toBe(3);
   });
 
-  it("commits parameter objects larger than the former byte ceiling", () => {
+  it("commits parameter objects above 64 KiB", () => {
     const parameters = Object.fromEntries(
       Array.from({ length: 5 }, (_, index) => [
         `parameter-${String(index)}`,
@@ -79,5 +64,12 @@ describe("analysis profile commitments", () => {
     expect(() =>
       analysisProfileSchema.parse({ ...profile, digest: "0".repeat(64) }),
     ).toThrow(/digest/u);
+  });
+
+  it("projects known provider identity fields at construction", () => {
+    const liveProvider = { ...PROVIDER, transient_status: "starting" };
+    const profile = createAnalysisProfile(liveProvider, { loader: "default" });
+    expect(profile.provider).toEqual(PROVIDER);
+    expect(analysisProfileSchema.parse(profile)).toEqual(profile);
   });
 });

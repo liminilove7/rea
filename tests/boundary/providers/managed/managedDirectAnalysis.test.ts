@@ -1,3 +1,4 @@
+import { projectCliAnalysisResult } from "../../../../src/cli/projectCliAnalysisResult.js";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -5,9 +6,11 @@ import { describe, expect, it } from "vitest";
 
 import { createTestTempDirectory } from "../../../fixtures/temporaryDirectory.js";
 
-import { runProviderAnalysis } from "../../../../src/composition/directAnalysis.js";
+import { createDirectAnalysis } from "../../../../src/composition/directAnalysis.js";
 import { parseEvidence } from "../../../../src/domain/evidence.js";
 import { buildManagedPeFixture } from "../../../../src/dotnet/ManagedPe.fixture.js";
+
+const { runProviderAnalysis } = createDirectAnalysis({});
 
 describe("managed direct-analysis path boundary", () => {
   it("returns provider evidence through the shared analysis service", async () => {
@@ -16,12 +19,14 @@ describe("managed direct-analysis path boundary", () => {
     await writeFile(path, buildManagedPeFixture());
 
     const evidence = parseEvidence(
-      await runProviderAnalysis(path, "inspect_managed_artifact", {}),
+      await runProviderAnalysis(path, "inspect_managed_artifact", {}).then(
+        projectCliAnalysisResult,
+      ),
     );
     expect(evidence).toMatchObject({
       operation: "inspect_managed_artifact",
       provider: { id: "rea-dotnet-static" },
-      subject: { local_path: path, format: "pe" },
+      subject: { local_path: path, identity: { format: "pe" } },
       normalized_result: {
         classification: { status: "managed", runtime_family: "modern-dotnet" },
         references: [expect.objectContaining({ name: "System.Runtime" })],
@@ -29,12 +34,14 @@ describe("managed direct-analysis path boundary", () => {
     });
 
     const memberEvidence = parseEvidence(
-      await runProviderAnalysis(path, "inspect_managed_members", {}),
+      await runProviderAnalysis(path, "inspect_managed_members", {}).then(
+        projectCliAnalysisResult,
+      ),
     );
     expect(memberEvidence).toMatchObject({
       operation: "inspect_managed_members",
       provider: { id: "rea-dotnet-static" },
-      subject: { local_path: path, format: "pe" },
+      subject: { local_path: path, identity: { format: "pe" } },
       normalized_result: {
         identity_scope: { token_identity: "build-local" },
         methods: [expect.objectContaining({ token: expect.any(String) })],
@@ -42,12 +49,16 @@ describe("managed direct-analysis path boundary", () => {
     });
 
     const boundaryEvidence = parseEvidence(
-      await runProviderAnalysis(path, "inspect_managed_native_boundaries", {}),
+      await runProviderAnalysis(
+        path,
+        "inspect_managed_native_boundaries",
+        {},
+      ).then(projectCliAnalysisResult),
     );
     expect(boundaryEvidence).toMatchObject({
       operation: "inspect_managed_native_boundaries",
       provider: { id: "rea-dotnet-static" },
-      subject: { local_path: path, format: "pe" },
+      subject: { local_path: path, identity: { format: "pe" } },
       normalized_result: {
         identity_scope: { token_identity: "build-local" },
         pinvoke_imports: [],

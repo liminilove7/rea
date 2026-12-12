@@ -1,58 +1,76 @@
-/**
- * Structural walk over indexed source-map envelopes. Both the browser
- * source-map fetcher and the artifact source-map reader accept version-3
- * maps with recursively indexed `sections`; this module owns that walk so
- * the two validators cannot drift. Leaf content checks (mappings, sources,
- * names, contents) stay with the callers, which enforce different
- * strictness.
- */
+import { isRecord } from "../kernel/isRecord.js";
+
+/** Artifact source declarations do not require generated-position decoding. */
 type SourceMapRecord = Readonly<Record<string, unknown>>;
 
-const isRecord = (value: unknown): value is SourceMapRecord =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
+export interface ExternalSourceMapSection {
+  readonly section_path: readonly number[];
+  readonly url: string;
+}
+
+export interface InvalidSourceMapSection {
+  readonly section_path: readonly number[];
+  readonly reason: string;
+}
+
+const invalidShape = (reason: string) => ({ kind: "invalid", reason }) as const;
+type InvalidShape = ReturnType<typeof invalidShape>;
+
+export type SourceMapSection =
+  | { readonly kind: "embedded"; readonly map: SourceMapRecord }
+  | { readonly kind: "external"; readonly url: string }
+  | InvalidShape;
+
+export type SourceMapSectionList =
+  | { readonly kind: "regular" }
+  | { readonly kind: "indexed"; readonly sections: readonly unknown[] }
+  | InvalidShape;
+
+/**
+ * Return the JSON parsing view of retained source-map text. ECMA-426 permits
+ * HTTP responses to start with `)]}'`; the first line is transport framing.
+ * Keep the original text for artifact identity and Evidence provenance.
+ * https://tc39.es/ecma426/#sec-fetchsourcemap
+ */
+export const sourceMapJsonText = (text: string): string => {
+  const withoutBom = text.replace(/^\uFEFF/u, "");
+  if (!withoutBom.startsWith(")]}'")) return withoutBom;
+  const newline = withoutBom.search(/[\r\n]/u);
+  return newline === -1 ? "" : withoutBom.slice(newline);
+};
+
+/** Classify section ownership once; an external URL takes precedence over map. */
+export const classifySourceMapSection = (
+  section: unknown,
+): SourceMapSection => {
+  if (!isRecord(section))
+    return invalidShape("Indexed source-map section must be an object.");
+  if (Object.hasOwn(section, "url"))
+    return typeof section.url === "string"
+      ? { kind: "external", url: section.url }
+      : invalidShape("External source-map section URL must be a string.");
+  if (!isRecord(section.map))
+    return invalidShape(
+      "Indexed source-map section requires an embedded map or external URL.",
+    );
+  if (!isVersion3Map(section.map))
+    return invalidShape(
+      "Indexed source-map section map is not a version 3 map.",
+    );
+  return { kind: "embedded", map: section.map };
+};
+
+/** A present `sections` member must be an array in every source-map consumer. */
+export const classifySourceMapSections = (
+  map: unknown,
+): SourceMapSectionList => {
+  if (!isRecord(map)) return invalidShape("Source map must be an object.");
+  if (!Object.hasOwn(map, "sections")) return { kind: "regular" };
+  return Array.isArray(map.sections)
+    ? { kind: "indexed", sections: map.sections }
+    : invalidShape("Indexed source-map sections must be an array.");
+};
 
 /** Whether a parsed value has the version-3 map shape. */
 export const isVersion3Map = (value: unknown): value is SourceMapRecord =>
   isRecord(value) && value.version === 3;
-
-const isValidOffset = (value: unknown): boolean =>
-  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-
-export interface FlattenSourceMapOptions {
-  /** Require each section offset to carry safe-integer line/column. */
-  readonly validateOffsets?: boolean;
-}
-
-/**
- * Collect leaf maps from an indexed source-map envelope, or undefined when
- * the envelope is not a version-3 map. A map carrying neither `mappings`
- * nor `sections` yields itself as the single leaf; callers decide whether
- * that leaf is valid content.
- */
-export const flattenSourceMapLeaves = (
-  root: unknown,
-  options?: FlattenSourceMapOptions,
-): readonly SourceMapRecord[] | undefined => {
-  if (!isVersion3Map(root)) return undefined;
-  const leaves: SourceMapRecord[] = [];
-  const pending: unknown[] = [root];
-  while (pending.length > 0) {
-    const map = pending.pop();
-    if (!isVersion3Map(map)) return undefined;
-    if (Array.isArray(map.sections)) {
-      for (const section of map.sections) {
-        if (!isRecord(section) || !isRecord(section.map)) return undefined;
-        if (options?.validateOffsets === true) {
-          if (!isRecord(section.offset)) return undefined;
-          if (
-            !isValidOffset(section.offset.line) ||
-            !isValidOffset(section.offset.column)
-          )
-            return undefined;
-        }
-        pending.push(section.map);
-      }
-    } else leaves.push(map);
-  }
-  return leaves;
-};

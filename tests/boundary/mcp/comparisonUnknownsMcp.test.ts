@@ -1,6 +1,5 @@
-import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
-import { expect, it, onTestFinished } from "vitest";
-import { z } from "zod";
+import { fileSubjectTarget } from "../../fixtures/evidenceSubject.js";
+import { expect, it } from "vitest";
 
 import { ARTIFACT_COMPARISON_EXAMPLE } from "../../../src/contracts/artifactComparisonExample.js";
 import { FUNCTION_COMPARISON_EXAMPLE } from "../../../src/contracts/functionComparisonExample.js";
@@ -10,23 +9,23 @@ import {
   type Evidence,
 } from "../../../src/domain/evidence.js";
 import { jsonValueSchema } from "../../../src/domain/jsonValue.js";
-import { createServer } from "../../../src/server/createServer.js";
 import { createTestBinarySession } from "../../fixtures/binarySession.js";
+import { createApplicationMcpHarness } from "../../fixtures/applicationMcpHarness.js";
 
 const connect = async () => {
   const session = createTestBinarySession(() => {
     throw new Error("Evidence comparison must not launch a provider");
   });
-  const server = createServer(session, session);
-  const client = new Client({ name: "comparison-unknowns", version: "1" });
-  onTestFinished(async () => {
-    await Promise.allSettled([client.close(), server.close(), session.close()]);
+  return createApplicationMcpHarness({
+    session,
+    clientIdentity: { name: "comparison-unknowns", version: "1" },
+    serverOptions: {
+      environment: {
+        ...process.env,
+        REA_MCP_MAX_INPUT_ELEMENTS: process.env.REA_MCP_MAX_INPUT_ELEMENTS,
+      },
+    },
   });
-  const [clientTransport, serverTransport] =
-    InMemoryTransport.createLinkedPair();
-  await server.connect(serverTransport);
-  await client.connect(clientTransport);
-  return { client, session };
 };
 
 const observeAgain = (
@@ -35,13 +34,10 @@ const observeAgain = (
   result = source.normalized_result,
 ) =>
   createEvidence(
-    source.subject === null
-      ? undefined
-      : {
-          path: `/tmp/fixture-${observation}`,
-          sha256: source.subject.digest.sha256,
-          format: source.subject.format,
-        },
+    {
+      ...fileSubjectTarget(source.subject),
+      path: `/tmp/fixture-${observation}`,
+    },
     source.provider,
     {
       predicateType: source.predicate_type,
@@ -50,6 +46,9 @@ const observeAgain = (
       result,
       confidence: source.confidence,
       authority: source.authority,
+      ...(source.relationship_coverage === null
+        ? {}
+        : { relationshipCoverage: source.relationship_coverage }),
     },
   );
 
@@ -70,7 +69,7 @@ it("retains one open unknown for an incomplete artifact compared with itself", a
   });
   expect(response.isError, JSON.stringify(response)).not.toBe(true);
   expect(response.structuredContent).toMatchObject({
-    result: { status: "truncated" },
+    normalized_result: { status: "truncated" },
   });
   expect(session.listUnknowns({ domain: "artifact-comparison" })).toMatchObject(
     [
@@ -106,7 +105,7 @@ it.each([
       });
       expect(response.isError, JSON.stringify(response)).not.toBe(true);
       expect(response.structuredContent).toMatchObject({
-        result: { status: "changed" },
+        normalized_result: { status: "changed" },
       });
     }
     expect(session.listUnknowns({ domain })).toHaveLength(2);
@@ -116,10 +115,7 @@ it.each([
       arguments: { left: pair.left, right },
     });
     expect(repeated.isError, JSON.stringify(repeated)).not.toBe(true);
-    const compared = parseEvidence(
-      z.object({ evidence: z.unknown() }).parse(repeated.structuredContent)
-        .evidence,
-    );
+    const compared = parseEvidence(repeated.structuredContent);
     expect(session.evidenceById(compared.evidence_id)).toEqual(compared);
     expect(session.exportEvidenceBundle()).toEqual(before);
   },

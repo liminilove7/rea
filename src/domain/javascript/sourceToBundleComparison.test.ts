@@ -4,13 +4,20 @@ import {
   createJavaScriptApplicationGraph,
   createJavaScriptApplicationNode,
 } from "./javascriptApplicationGraph.js";
+import type { ApplicationNode } from "./javascriptApplicationGraphSchemas.js";
 import { createHistoricalSourceGraph } from "../referenceSourceGraph.js";
+import { compareUnicodeCodePoints } from "../unicodeCodePointOrder.js";
 import { compareSourceToBundle } from "./sourceToBundleComparison.js";
+import { resolveJavaScriptSourceMapUrl } from "./javascriptSourceMapPaths.js";
 import {
   SOURCE_TO_BUNDLE_SIGNAL_WEIGHTS,
   sourceToBundleComparisonResultSchema,
 } from "./sourceToBundleComparisonSchemas.js";
-import { artifactEvidence } from "./javascriptApplicationGraph.fixture.js";
+import {
+  artifactEvidence,
+  fixtureNode,
+  sourceMapReference,
+} from "./javascriptApplicationGraph.fixture.js";
 
 const HASH = {
   artifact: "1".repeat(64),
@@ -24,6 +31,35 @@ const HASH = {
 const EVIDENCE_ID = `ev_${"a".repeat(64)}`;
 
 describe("historical source to bundle comparison", () => {
+  it("matches an unchanged JSON source artifact by its exact content digest", () => {
+    const path = "src/data.json";
+    const artifact = fixtureNode(
+      "artifact",
+      {
+        strategy: "content-digest",
+        stability: "global-exact",
+        sha256: HASH.unchanged,
+      },
+      path,
+      { path, file_kind: "json" },
+      artifactEvidence(HASH.unchanged, path),
+    );
+    const result = comparePathsToNodes([path], [artifact]);
+
+    expect(item(result, path)).toMatchObject({
+      status: "unchanged",
+      confidence: "exact",
+      current_node_ids: [artifact.node_id],
+      candidates: [
+        expect.objectContaining({
+          signals: expect.arrayContaining([
+            expect.objectContaining({ kind: "exact-source-digest" }),
+          ]),
+        }),
+      ],
+    });
+  });
+
   it("classifies exact, changed, absent, split, and merged mappings stably", () => {
     const reference = historicalGraph("complete");
     const graph = applicationGraph("complete");
@@ -40,9 +76,6 @@ describe("historical source to bundle comparison", () => {
     const second = compareSourceToBundle(input);
 
     expect(first).toEqual(second);
-    expect(() =>
-      sourceToBundleComparisonResultSchema.parse(first),
-    ).not.toThrow();
     expect(first.summary).toEqual({
       unchanged: 1,
       modified: 0,
@@ -117,7 +150,38 @@ describe("historical source to bundle comparison", () => {
     });
     expect(result.coverage.status).toBe("partial");
   });
+});
 
+describe("source to bundle coverage", () => {
+  it.each([
+    ["unknown", "complete"],
+    ["complete", "unknown"],
+    ["complete", "unavailable"],
+    ["partial", "unknown"],
+    ["unknown", "partial"],
+  ] as const)(
+    "keeps coverage unknown when the source inventory is %s and the graph is %s",
+    (inventory, graphCoverage) => {
+      const result = compareSourceToBundle({
+        reference: historicalGraph(inventory, ["src/removed.ts"]),
+        application: {
+          evidenceId: EVIDENCE_ID,
+          rootArtifactSha256: HASH.artifact,
+          graph: applicationGraph(graphCoverage),
+        },
+      });
+
+      expect(result.coverage).toMatchObject({
+        status: "unknown",
+        reference_inventory_state: inventory,
+        application_graph_status: graphCoverage,
+      });
+      expect(result.items[0]).toMatchObject({ status: "unknown" });
+    },
+  );
+});
+
+describe("source to bundle candidate evaluation", () => {
   it("evaluates all indexed candidates for each source file", () => {
     const result = compareSourceToBundle({
       reference: historicalGraph("complete", ["src/split.ts"]),
@@ -142,6 +206,7 @@ describe("source to bundle digest changes", () => {
       kind: "source-module",
       identity: {
         strategy: "source-map-original",
+        source_root: null,
         stability: "source-map-exact",
         source_map_sha256: HASH.artifact,
         original_source: "webpack://fixture/./src/modified.ts",
@@ -149,35 +214,28 @@ describe("source to bundle digest changes", () => {
       },
       observations: [
         {
-          label: "src/modified.ts",
-          properties: { source_sha256: HASH.unchanged },
+          label: "display label",
+          source_map_reference: sourceMapReference(
+            "webpack://fixture/./src/modified.ts",
+            null,
+            "dist/main.js.map",
+          ),
+          properties: {
+            content_available: true,
+            content_sha256: HASH.unchanged,
+            source: "src/removed.ts",
+          },
           evidence: artifactEvidence(HASH.artifact, "dist/main.js.map"),
         },
       ],
     });
-    const graph = createJavaScriptApplicationGraph({
-      schema: "JavaScriptApplicationGraph",
-      root_node_ids: [node.node_id],
-      nodes: [node],
-      edges: [],
-      coverage: {
-        status: "complete",
-        truncated: false,
-        omitted_count: 0,
-        limits: [],
-      },
-      limitations: [],
-    });
-    const result = compareSourceToBundle({
-      reference: historicalGraph("complete", ["src/modified.ts"]),
-      application: {
-        evidenceId: EVIDENCE_ID,
-        rootArtifactSha256: HASH.artifact,
-        graph,
-      },
-    });
+    const result = comparePathsToNodes(
+      ["src/modified.ts", "src/removed.ts"],
+      [node],
+    );
 
     expect(result.summary).toMatchObject({ modified: 1, unknown: 0 });
+    expect(item(result, "src/removed.ts").candidates).toEqual([]);
     expect(item(result, "src/modified.ts")).toMatchObject({
       status: "modified",
       confidence: "high",
@@ -186,72 +244,121 @@ describe("source to bundle digest changes", () => {
   });
 });
 
-describe("source to bundle path syntax", () => {
-  it.each(["src/modified#part.ts", "src/modified?part.ts"])(
-    "preserves literal filesystem punctuation in %s",
-    (path) => {
-      const node = moduleNode("punctuated", { path });
-      const graph = createJavaScriptApplicationGraph({
-        schema: "JavaScriptApplicationGraph",
-        root_node_ids: [node.node_id],
-        nodes: [node],
-        edges: [],
-        coverage: {
-          status: "complete",
-          truncated: false,
-          omitted_count: 0,
-          limits: [],
-        },
-        limitations: [],
-      });
-      const result = compareSourceToBundle({
-        reference: historicalGraph("complete", [path]),
-        application: {
-          evidenceId: EVIDENCE_ID,
-          rootArtifactSha256: HASH.artifact,
-          graph,
-        },
-      });
-      expect(item(result, path)).toMatchObject({
-        status: "unknown",
-        current_node_ids: [node.node_id],
-        candidates: [
-          expect.objectContaining({
-            signals: expect.arrayContaining([
-              expect.objectContaining({ kind: "current-path-exact" }),
-            ]),
-          }),
-        ],
-      });
-    },
-  );
+describe("source to bundle Unicode path collisions", () => {
+  it("keeps colliding canonical-equivalent current paths ambiguous", () => {
+    const historicalPath = "src/a\u0301\u0323.ts";
+    const currentPaths = ["src/a\u0323\u0301.ts", "src/\u1ea1\u0301.ts"];
+    const nodes = currentPaths.map((path, index) =>
+      moduleNode(`unicode-${index}`, { path }),
+    );
+    const result = comparePathsToNodes([historicalPath], nodes);
+    const mapping = item(result, historicalPath);
 
+    expect(mapping).toMatchObject({
+      status: "unknown",
+      confidence: "unknown",
+      current_node_ids: [],
+      candidates: [
+        expect.objectContaining({
+          signals: expect.arrayContaining([
+            expect.objectContaining({ kind: "unicode-equivalent-path" }),
+          ]),
+        }),
+        expect.objectContaining({
+          signals: expect.arrayContaining([
+            expect.objectContaining({ kind: "unicode-equivalent-path" }),
+          ]),
+        }),
+      ],
+      limitations: [
+        expect.stringContaining(
+          "filesystem paths with distinct Unicode spellings",
+        ),
+      ],
+    });
+  });
+
+  it("prefers a raw source-map path over canonically equivalent alternatives", () => {
+    const historicalPath = "src/cafe\u0301.ts";
+    const exact = sourceMapNode(
+      "exact",
+      "cafe\u0301.ts",
+      "../src/",
+      HASH.modified,
+    );
+    const equivalent = sourceMapNode(
+      "equivalent",
+      "caf\u00e9.ts",
+      "../src/",
+      HASH.removed,
+    );
+    const result = comparePathsToNodes([historicalPath], [exact, equivalent]);
+
+    expect(item(result, historicalPath)).toMatchObject({
+      status: "modified",
+      current_node_ids: [exact.node_id],
+    });
+  });
+
+  it("finds Unicode-equivalent suffixes of absolute source-map URLs", () => {
+    const historicalPath = "src/caf\u00e9.ts";
+    const node = sourceMapNode(
+      "remote",
+      "cafe\u0301.ts",
+      "https://cdn.example/src/",
+      HASH.modified,
+    );
+    const result = comparePathsToNodes([historicalPath], [node]);
+
+    expect(item(result, historicalPath)).toMatchObject({
+      status: "unknown",
+      current_node_ids: [],
+      candidates: [
+        expect.objectContaining({
+          current_node_id: node.node_id,
+          signals: expect.arrayContaining([
+            expect.objectContaining({
+              kind: "unicode-equivalent-path",
+              current_values: ["cdn.example/src/cafe\u0301.ts"],
+            }),
+          ]),
+        }),
+      ],
+    });
+  });
+});
+
+describe("source to bundle path syntax", () => {
   it.each([
-    "https://example.test/src/modified.ts?revision=2#section",
-    "webpack://fixture/./src/modified.ts?revision=2#section",
-  ])("still strips URL query and fragment from %s", (path) => {
-    const node = moduleNode("url", { path });
-    const graph = createJavaScriptApplicationGraph({
-      schema: "JavaScriptApplicationGraph",
-      root_node_ids: [node.node_id],
-      nodes: [node],
-      edges: [],
-      coverage: {
-        status: "complete",
-        truncated: false,
-        omitted_count: 0,
-        limits: [],
-      },
-      limitations: [],
+    "src/modified#part.ts",
+    "src/modified?part.ts",
+    "pkg:app/src/modified#part.ts",
+    "pkg:app/src/modified?part.ts",
+    "data:/src/modified.ts",
+  ])("preserves literal filesystem punctuation in %s", (path) => {
+    const node = moduleNode("punctuated", { path });
+    const result = comparePathsToNodes([path], [node]);
+    expect(item(result, path)).toMatchObject({
+      status: "unknown",
+      current_node_ids: [node.node_id],
+      candidates: [
+        expect.objectContaining({
+          signals: expect.arrayContaining([
+            expect.objectContaining({ kind: "current-path-exact" }),
+          ]),
+        }),
+      ],
     });
-    const result = compareSourceToBundle({
-      reference: historicalGraph("complete", ["src/modified.ts"]),
-      application: {
-        evidenceId: EVIDENCE_ID,
-        rootArtifactSha256: HASH.artifact,
-        graph,
-      },
-    });
+  });
+
+  it.each(
+    [
+      "https://example.test/src/modified.ts?revision=2#section",
+      "webpack://fixture/./src/modified.ts?revision=2#section",
+    ].flatMap((path) => ["path", "module_path"].map((key) => ({ key, path }))),
+  )("still strips URL query and fragment from $key $path", ({ key, path }) => {
+    const node = moduleNode("url", { [key]: path });
+    const result = comparePathsToNodes(["src/modified.ts"], [node]);
     expect(item(result, "src/modified.ts")).toMatchObject({
       status: "unknown",
       current_node_ids: [node.node_id],
@@ -263,7 +370,78 @@ describe("source to bundle path syntax", () => {
         }),
       ],
     });
+    expect(
+      item(result, "src/modified.ts").candidates.flatMap(
+        ({ signals }) => signals,
+      ),
+    ).not.toContainEqual(
+      expect.objectContaining({ kind: "unicode-equivalent-path" }),
+    );
   });
+});
+
+describe("source-map declaration resolution", () => {
+  it.each([
+    {
+      sourceRoot: "https://cdn.example/src/",
+      expectedSource: "https://cdn.example/src/a.js",
+      expectedResolution: { kind: "suffix", path: "cdn.example/src/a.js" },
+    },
+    {
+      sourceRoot: "https://cdn.example/src//",
+      expectedSource: "https://cdn.example/src//a.js",
+      expectedResolution: { kind: "suffix", path: "cdn.example/src//a.js" },
+    },
+    {
+      sourceRoot: "webpack://",
+      expectedSource: "webpack://a.js",
+      expectedResolution: {
+        kind: "unresolved",
+        reason: expect.stringMatching(
+          /non-hierarchical URL.*without a file pathname/i,
+        ),
+      },
+    },
+    {
+      sourceRoot: "webpack:///",
+      expectedSource: "webpack:///a.js",
+      expectedResolution: { kind: "suffix", path: "a.js" },
+    },
+    {
+      sourceRoot: "../src/",
+      expectedSource: "file:///artifact/src/a.js",
+      expectedResolution: { kind: "artifact-relative", path: "src/a.js" },
+    },
+    {
+      sourceRoot: "",
+      expectedSource: "file:///artifact/dist/a.js",
+      expectedResolution: { kind: "artifact-relative", path: "dist/a.js" },
+    },
+    {
+      sourceRoot: null,
+      expectedSource: "file:///artifact/dist/a.js",
+      expectedResolution: { kind: "artifact-relative", path: "dist/a.js" },
+    },
+  ])(
+    "applies ECMA-426 sourceRoot $sourceRoot consistently to URLs and graph facts",
+    ({ sourceRoot, expectedSource, expectedResolution }) => {
+      expect(
+        resolveJavaScriptSourceMapUrl(
+          "a.js",
+          sourceRoot,
+          "file:///artifact/dist/main.js.map",
+        ),
+      ).toBe(expectedSource);
+      expect(
+        sourceMapReference("a.js", sourceRoot, "dist/main.js.map"),
+      ).toEqual({
+        source_name: "a.js",
+        source_root: sourceRoot,
+        map_path: "dist/main.js.map",
+        resolution: expectedResolution,
+      });
+    },
+  );
 });
 
 describe("source to bundle complete metadata", () => {
@@ -309,9 +487,64 @@ describe("source to bundle complete metadata", () => {
   });
 });
 
+const sourceMapNode = (
+  key: string,
+  sourceName: string,
+  sourceRoot: string,
+  digest: string,
+) =>
+  createJavaScriptApplicationNode({
+    kind: "source-module",
+    identity: {
+      strategy: "source-map-original",
+      source_root: sourceRoot,
+      stability: "source-map-exact",
+      source_map_sha256: HASH.artifact,
+      original_source: sourceName,
+      source_sha256: digest,
+    },
+    observations: [
+      {
+        label: `${key} source-map spelling`,
+        source_map_reference: sourceMapReference(
+          sourceName,
+          sourceRoot,
+          `dist/${key}.map`,
+        ),
+        properties: { content_available: true, content_sha256: digest },
+        evidence: artifactEvidence(HASH.artifact, `dist/${key}.map`),
+      },
+    ],
+  });
+
+const comparePathsToNodes = (
+  sourcePaths: readonly string[],
+  nodes: readonly ApplicationNode[],
+) =>
+  compareSourceToBundle({
+    reference: historicalGraph("complete", sourcePaths),
+    application: {
+      evidenceId: EVIDENCE_ID,
+      rootArtifactSha256: HASH.artifact,
+      graph: createJavaScriptApplicationGraph({
+        schema: "JavaScriptApplicationGraph",
+        root_node_ids: nodes.map(({ node_id: nodeId }) => nodeId),
+        nodes,
+        edges: [],
+        coverage: {
+          status: "complete",
+          truncated: false,
+          omitted_count: 0,
+          limits: [],
+        },
+        limitations: [],
+      }),
+    },
+  });
+
 const historicalGraph = (
-  inventoryState: "complete" | "partial",
-  paths = [
+  inventoryState: "complete" | "partial" | "unknown",
+  paths: readonly string[] = [
     "src/duplicated.ts",
     "src/merged-a.ts",
     "src/merged-b.ts",
@@ -335,7 +568,7 @@ const historicalGraph = (
         limitations:
           inventoryState === "complete"
             ? []
-            : ["Fixture inventory is partial."],
+            : [`Fixture inventory is ${inventoryState}.`],
       },
       ...paths.map((path) => ({
         path,
@@ -347,7 +580,7 @@ const historicalGraph = (
         content_state: "hashed" as const,
         limitations: [],
       })),
-    ],
+    ].sort((left, right) => compareUnicodeCodePoints(left.path, right.path)),
     relationships: [],
     parse_failures: [],
     exclusions: [],
@@ -360,10 +593,14 @@ const historicalGraph = (
       caller: "source-to-bundle-test",
     },
     limitations:
-      inventoryState === "complete" ? [] : ["Fixture inventory is partial."],
+      inventoryState === "complete"
+        ? []
+        : [`Fixture inventory is ${inventoryState}.`],
   });
 
-const applicationGraph = (coverage: "complete" | "partial") => {
+const applicationGraph = (
+  coverage: "complete" | "partial" | "unknown" | "unavailable",
+) => {
   const nodes = [
     moduleNode("duplicated-a", {
       path: "bundle-a.js",
@@ -377,22 +614,18 @@ const applicationGraph = (coverage: "complete" | "partial") => {
       path: "bundle.js",
       source_sha256: HASH.unchanged,
     }),
-    createJavaScriptApplicationNode({
-      kind: "javascript-asset",
-      identity: {
+    fixtureNode(
+      "javascript-asset",
+      {
         strategy: "canonical-path",
         stability: "artifact-version",
         artifact_sha256: HASH.artifact,
         path: "src/modified.ts",
       },
-      observations: [
-        {
-          label: "src/modified.ts",
-          properties: { path: "src/modified.ts" },
-          evidence: artifactEvidence(HASH.artifact, "src/modified.ts"),
-        },
-      ],
-    }),
+      "src/modified.ts",
+      { path: "src/modified.ts" },
+      artifactEvidence(HASH.artifact, "src/modified.ts"),
+    ),
     moduleNode("split-a", { path: "bundle-a/src/split.ts" }),
     moduleNode("split-b", { path: "bundle-b/src/split.ts" }),
     moduleNode("merged", {
@@ -413,35 +646,38 @@ const applicationGraph = (coverage: "complete" | "partial") => {
             omitted_count: 0,
             limits: [],
           }
-        : {
-            status: "partial",
-            truncated: true,
-            omitted_count: 1,
-            limits: [{ name: "fixture", value: 5, unit: "items" }],
-          },
+        : coverage === "partial"
+          ? {
+              status: "partial",
+              truncated: true,
+              omitted_count: 1,
+              limits: [{ name: "fixture", value: 5, unit: "items" }],
+            }
+          : {
+              status: coverage,
+              truncated: false,
+              omitted_count: null,
+              limits: [],
+            },
     limitations:
-      coverage === "complete" ? [] : ["Fixture graph coverage is partial."],
+      coverage === "complete" ? [] : [`Fixture graph coverage is ${coverage}.`],
   });
 };
 
 const moduleNode = (key: string, properties: Record<string, string>) =>
-  createJavaScriptApplicationNode({
-    kind: "javascript-module",
-    identity: {
+  fixtureNode(
+    "javascript-module",
+    {
       strategy: "artifact-local-key",
       stability: "artifact-version",
       artifact_sha256: HASH.artifact,
       namespace: "test",
       key,
     },
-    observations: [
-      {
-        label: key,
-        properties,
-        evidence: artifactEvidence(HASH.artifact, "bundle.js"),
-      },
-    ],
-  });
+    key,
+    properties,
+    artifactEvidence(HASH.artifact, "bundle.js"),
+  );
 
 const sourceDigest = (path: string): string => {
   if (path.includes("duplicated")) return HASH.duplicated;

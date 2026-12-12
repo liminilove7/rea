@@ -1,9 +1,8 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
 import { access } from "node:fs/promises";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { projectAnalysisError } from "../../../../src/domain/analysisErrorProjection.js";
 import { ok } from "../../../../src/domain/result.js";
 import type {
   BridgeLauncher,
@@ -18,6 +17,8 @@ import {
   hopperFixturePath as fixturePath,
   startHopperFixtureClient as startClient,
 } from "./hopperClient.fixture.js";
+import { stopProviderProcessFixture } from "../../../fixtures/providerProcess.js";
+import { expectProcessRunning } from "../../../support/process/observePosixProcess.js";
 
 class OwnedFixtureLauncher implements BridgeLauncher {
   ownership:
@@ -50,52 +51,6 @@ class OwnedFixtureLauncher implements BridgeLauncher {
       shutdownMode: "process-cleanup" as const,
       cleanup: () => cleanupOwnedProcessGroup(started.ownership),
     });
-  }
-}
-
-class UnconfirmedFixtureLauncher implements BridgeLauncher {
-  launch(session: BridgeSession) {
-    return Promise.resolve(
-      ok({
-        process: spawn(
-          process.execPath,
-          [
-            fixturePath,
-            session.socketPath,
-            session.token,
-            session.runId,
-            "unconfirmed",
-          ],
-          { stdio: ["ignore", "ignore", "pipe"] },
-        ),
-        ownsProcessLifetime: false,
-        providerLifetime: "external-application" as const,
-        shutdownMode: "bridge-request" as const,
-      }),
-    );
-  }
-}
-
-class UnconfirmedOwnedFixtureLauncher implements BridgeLauncher {
-  launch(session: BridgeSession) {
-    return Promise.resolve(
-      ok({
-        process: spawn(
-          process.execPath,
-          [
-            fixturePath,
-            session.socketPath,
-            session.token,
-            session.runId,
-            "unconfirmed",
-          ],
-          { stdio: ["ignore", "ignore", "pipe"] },
-        ),
-        ownsProcessLifetime: true as const,
-        providerLifetime: "launcher-process" as const,
-        shutdownMode: "bridge-request" as const,
-      }),
-    );
   }
 }
 
@@ -158,56 +113,6 @@ describe("HopperClient cleanup", () => {
     });
   });
 
-  it("reports unconfirmed unowned document cleanup as a typed close failure", async () => {
-    const client = new HopperClient({
-      launcher: new UnconfirmedFixtureLauncher(),
-      startupTimeoutMs: 1_000,
-    });
-    clients.push(client);
-    expect((await client.start()).ok).toBe(true);
-
-    const closed = await client.closeWithOutcome();
-
-    expect(closed).toMatchObject({
-      ok: false,
-      error: {
-        _tag: "ProviderAdapterError",
-        cleanupIncomplete: true,
-        cleanupResources: ["hopper-document"],
-      },
-    });
-    if (!closed.ok)
-      expect(projectAnalysisError(closed.error)).toMatchObject({
-        code: "cleanup_incomplete",
-        details: {
-          provider_id: "hopper",
-          operation: "close_binary",
-          cleanup: "incomplete",
-          resources: ["hopper-document"],
-        },
-      });
-  });
-
-  it("does not treat an owned launcher exit as bridge document shutdown", async () => {
-    const client = new HopperClient({
-      launcher: new UnconfirmedOwnedFixtureLauncher(),
-      startupTimeoutMs: 1_000,
-    });
-    clients.push(client);
-    expect((await client.start()).ok).toBe(true);
-
-    const closed = await client.closeWithOutcome();
-
-    expect(closed).toMatchObject({
-      ok: false,
-      error: {
-        _tag: "ProviderAdapterError",
-        cleanupIncomplete: true,
-        cleanupResources: ["hopper-document"],
-      },
-    });
-  });
-
   it("kills only its owned Hopper group and emits sanitized shutdown coordinates", async () => {
     const unrelated = spawn(
       process.execPath,
@@ -237,7 +142,7 @@ describe("HopperClient cleanup", () => {
       const unrelatedPid = unrelated.pid;
       if (unrelatedPid === undefined)
         throw new Error("Unrelated Hopper fixture has no PID");
-      expect(() => process.kill(unrelatedPid, 0)).not.toThrow();
+      await expectProcessRunning(unrelatedPid);
       expect(diagnostics).toContainEqual({
         type: "owned-shutdown",
         status: "verified-cleanup",
@@ -248,7 +153,7 @@ describe("HopperClient cleanup", () => {
       });
       expect(JSON.stringify(diagnostics)).not.toContain(runId);
     } finally {
-      await stopUnrelatedFixture(unrelated);
+      await stopProviderProcessFixture(unrelated);
     }
   });
 
@@ -270,11 +175,3 @@ describe("HopperClient cleanup", () => {
     expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
   });
 });
-const stopUnrelatedFixture = async (child: ChildProcess): Promise<void> => {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  const exited = new Promise<void>((resolve) => {
-    child.once("exit", () => resolve());
-  });
-  child.kill("SIGKILL");
-  await exited;
-};

@@ -1,43 +1,73 @@
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { HOST_PLATFORM } from "../platform/HostPlatform.js";
+import { regularFileCancellation } from "../filesystem/OwnedRegularFile.js";
+import { mkdtemp, realpath, rm, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { Readable } from "node:stream";
 
-import { parse } from "plist";
-import { z } from "zod";
-
 import type { ArtifactCommand } from "../domain/artifactGraph.js";
 import {
   ArtifactReaderFailure,
+  ArtifactResourceScope,
   type ArtifactEntry,
   type ArtifactReader,
-} from "./ArtifactReader.js";
-import { DirectoryArtifactReader } from "./DirectoryArtifactReader.js";
-import { execFileOutput } from "../process/ExecFileOutput.js";
-const DETACH_TIMEOUT_MS = 120_000;
+  type ArtifactTraversalOptions,
+  DirectoryArtifactReader,
+} from "../resources/index.js";
+import { declaredArtifactEntries } from "./ArtifactTraversalObservation.js";
+import {
+  NonRegularFileReadError,
+  RegularFileAdmissionFailure,
+  openRegularFile,
+} from "../filesystem/RegularFile.js";
+import { OwnedFileHandle } from "../filesystem/OwnedFileHandle.js";
+import { randomUUID } from "node:crypto";
+import {
+  OwnedCommandFailure,
+  prepareOwnedCommand,
+  runOwnedCommand,
+} from "../process/OwnedCommand.js";
+import type { ProcessTerminationPolicy } from "../process/ProviderProcess.js";
+import { launcherFailureOf } from "../process/launchFailure.js";
+import { capturedProviderOutput } from "../process/capturedProviderOutput.js";
+import { retainOwnedCommandCleanup } from "../providers/OwnedCommandCleanup.js";
+import {
+  parseNativeDmgAttachOutput,
+  parseNativeDmgInfo,
+  resolveNativeDmgOwnership,
+  type NativeDmgAttachOutput,
+  type NativeDmgInfo,
+} from "./NativeDmgOwnership.js";
+import { invariantViolation } from "../domain/internalInvariant.js";
+import { errorMessage } from "../kernel/errorMessage.js";
+const HDIUTIL = "/usr/bin/hdiutil";
+const HDIUTIL_COMMAND_TIMEOUT_MS = 120_000;
 /**
- * Waits before rechecking devices whose detach failed. A related device's
- * later detach can eject one, `hdiutil info` can still list an ejected device
- * briefly, and a volume can report busy just after it was read.
+ * hdiutil rolls back an attach it started when asked to stop with SIGTERM, so
+ * owned cleanup asks first and kills what remains only after this grace.
  */
+const HDIUTIL_TERMINATION: ProcessTerminationPolicy = {
+  signal: "SIGTERM",
+  graceMs: 5_000,
+};
+/** Retained bytes per stream; attach and info plists are far smaller. */
+const HDIUTIL_OUTPUT_BYTES = 16 * 1024 * 1024;
+/** Conditional recovery guidance; a path match never grants attachment ownership. */
+const DMG_EXISTING_ATTACHMENT_RECOVERY =
+  "hdiutil refused a private read-only DMG attachment after listing an existing attachment of this image path. If it is still attached, ask its owner to release it when safe, then retry. REA does not borrow or detach existing attachments.";
+const DMG_CHECKSUM_ABSENT_LIMITATION =
+  "hdiutil verify found no stored checksum in this disk image, so its integrity was not verified; the root SHA-256 identifies the inventoried bytes.";
+const VERIFY_TRANSIENT_DELAY_MS = 250;
+const VERIFY_UNKNOWN_SETTLE_DELAYS_MS = [250, 500] as const;
+// APFS ejects and busy reporting can lag a detach attempt.
 const DETACH_SETTLE_DELAYS_MS = [250, 500, 1000] as const;
-const attachOutputSchema = z.object({
-  "system-entities": z.array(
-    z.object({
-      "dev-entry": z.string().startsWith("/dev/"),
-      "mount-point": z.string().optional(),
-    }),
-  ),
-});
-const infoOutputSchema = z.object({
-  images: z.array(
-    z.object({
-      "system-entities": z.array(z.object({ "dev-entry": z.string() })),
-    }),
-  ),
-});
-
-/** Narrow host seam for tested, shell-free hdiutil lifecycle operations. */
+const delay = (milliseconds: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, milliseconds));
+/**
+ * Narrow host seam for tested, shell-free hdiutil lifecycle operations. `run`
+ * resolves with any ordinary exit and rejects with the command owner's raw
+ * failure, such as an `OwnedCommandFailure` or a launcher's error.
+ */
 export interface NativeDmgHost {
   run(
     arguments_: readonly string[],
@@ -51,93 +81,342 @@ export interface NativeDmgHost {
   }>;
   /** Wait between detach rechecks; tests may resolve immediately. */
   delay?(milliseconds: number): Promise<void>;
+  /** Retry hdiutil processes whose cleanup failed; rejects while any remains. */
+  close?(): Promise<void>;
 }
 
-const systemHost: NativeDmgHost = {
-  delay: (milliseconds) =>
-    new Promise((resolve) => setTimeout(resolve, milliseconds)),
-  async run(arguments_, signal, options) {
+interface NativeDmgFailureClassification {
+  readonly reason: ArtifactReaderFailure["reason"];
+  readonly verifyDiagnostic?: string;
+  /**
+   * hdiutil could not recognize the target, for a reason it reported only in
+   * localized text; the cause stays unknown unless the target cannot be opened.
+   */
+  readonly unrecognizedImage?: boolean;
+  /** hdiutil found no stored checksum, so verification neither passed nor failed. */
+  readonly checksumAbsent?: boolean;
+}
+
+class NativeDmgCommandFailure extends ArtifactReaderFailure {
+  readonly processNotStarted: boolean;
+  readonly verifyDiagnostic: string | undefined;
+  readonly unrecognizedImage: boolean;
+  readonly checksumAbsent: boolean;
+  readonly exitCode: number | null;
+
+  constructor(
+    failure: NativeDmgFailureClassification,
+    message: string,
+    readonly stdout: string,
+    options?: {
+      readonly cause?: unknown;
+      readonly cancellation?: { readonly reason: unknown };
+      readonly processNotStarted?: boolean;
+      readonly exitCode?: number;
+    },
+  ) {
+    super(failure.reason, message, {
+      ...(options?.cause === undefined ? {} : { cause: options.cause }),
+      ...(options?.cancellation === undefined
+        ? {}
+        : { cancellation: options.cancellation }),
+      // Only hdiutil verify classifies a DMG failure as integrity.
+      integrityCheck:
+        failure.reason === "integrity" ? "image-checksum" : undefined,
+      // hdiutil's own verdict that the bytes are not a disk image it reads.
+      parseFailure:
+        failure.reason === "unsupported"
+          ? {
+              kind: "unsupported",
+              format: "dmg",
+              detail: message,
+              undecodedContent: false,
+            }
+          : undefined,
+    });
+    this.processNotStarted = options?.processNotStarted ?? false;
+    this.verifyDiagnostic = failure.verifyDiagnostic;
+    this.unrecognizedImage = failure.unrecognizedImage ?? false;
+    this.checksumAbsent = failure.checksumAbsent ?? false;
+    this.exitCode = options?.exitCode ?? null;
+  }
+}
+
+const createSystemHost = (
+  environment: Readonly<NodeJS.ProcessEnv>,
+): NativeDmgHost => {
+  // Owns hdiutil processes whose cleanup failed until the reader closes.
+  const processes = new ArtifactResourceScope();
+  const retained = {
+    retain: (owner: { close(): Promise<void> }, resource: string) => {
+      processes.retain({
+        kind: "lease",
+        resource,
+        lease: { release: () => owner.close() },
+      });
+    },
+    run: <T>(work: () => Promise<T>) => work(),
+  };
+  const runOwned: NativeDmgHost["run"] = async (
+    arguments_,
+    signal,
+    options,
+  ) => {
     try {
-      const { stdout, stderr } = await execFileOutput(
-        "/usr/bin/hdiutil",
-        [...arguments_],
+      await prepareOwnedCommand(signal);
+      const snapshot = await runOwnedCommand(
         {
-          ...(options === undefined ? {} : { timeout: options.timeoutMs }),
-          ...(signal === undefined ? {} : { signal }),
+          command: HDIUTIL,
+          arguments: [...arguments_],
+          runId: `rea-hdiutil-${randomUUID()}`,
+          hostEnvironment: environment,
         },
+        {
+          timeoutMs: options?.timeoutMs ?? null,
+          diagnosticBytes: {
+            stdout: HDIUTIL_OUTPUT_BYTES,
+            stderr: HDIUTIL_OUTPUT_BYTES,
+          },
+          acceptNonZeroExit: true,
+          termination: HDIUTIL_TERMINATION,
+        },
+        { signal },
       );
-      return { stdout, stderr, exitCode: 0 };
+      // An accepted run exited normally, so it has a numeric status.
+      if (typeof snapshot.exitCode !== "number")
+        throw invariantViolation("hdiutil completed without an exit status");
+      const { stdout, stderr } = capturedProviderOutput(snapshot);
+      return { stdout, stderr, exitCode: snapshot.exitCode };
     } catch (cause: unknown) {
-      if (cause instanceof Error && cause.name === "AbortError")
-        throw new ArtifactReaderFailure("cancelled", "DMG operation cancelled");
-      const exitCode = processExitCode(cause);
-      if (exitCode !== undefined)
-        return {
-          stdout: processOutput(cause, "stdout"),
-          stderr: processOutput(cause, "stderr"),
-          exitCode,
-          cause,
-        };
-      throw new ArtifactReaderFailure(
-        commandFailureReason(cause, arguments_[0]),
-        `hdiutil ${arguments_[0] ?? "operation"} failed: ${describeCommandFailure(cause, arguments_)}`,
-        { cause },
+      retainOwnedCommandCleanup(
+        cause,
+        retained,
+        "artifact",
+        `hdiutil ${arguments_[0] ?? "operation"}`,
       );
+      throw cause;
     }
-  },
+  };
+  return {
+    delay,
+    // Admission retries retained cleanup first and stays blocked while it is
+    // unresolved, so no hdiutil starts beside one REA could not stop.
+    run: (arguments_, signal, options) =>
+      processes.run(() => runOwned(arguments_, signal, options)),
+    // The reader releases retained commands before and after its close-time
+    // detach, so this retries them without ending admission.
+    close: () => processes.retryCleanup(),
+  };
 };
 
 /** Read-only macOS DMG adapter that owns attachment and reverse-order detach. */
 export class NativeDmgArtifactReader implements ArtifactReader {
   readonly format = "file" as const;
+  private readonly host: NativeDmgHost;
   readonly #provenance: ArtifactCommand[] = [];
+  #initialization: Promise<void> | undefined;
   #directory: DirectoryArtifactReader | undefined;
   #devices: string[] = [];
+  #inventoryConfirmedDevices = new Set<string>();
   #mountRoot: string | undefined;
+  #baselineDevices = new Set<string>();
+  #attachOutput: NativeDmgAttachOutput | undefined;
+  #attachOutputReturned = false;
+  #attachMayHaveMounted = false;
+  #ownershipUncertainty: string | undefined;
+  #closed = false;
+  #closePromise: Promise<void> | undefined;
+  readonly #activeDirectoryOperations = new Set<Promise<unknown>>();
+  #verificationProbeHandle: OwnedFileHandle | undefined;
+  #checksumAbsent = false;
 
-  private constructor(
+  constructor(
     private readonly path: string,
-    private readonly host: NativeDmgHost,
-  ) {}
-
-  /** Verify and attach one image beneath an exclusively owned temporary root. */
-  static async create(
-    path: string,
-    signal?: AbortSignal,
-    host: NativeDmgHost = systemHost,
-  ): Promise<NativeDmgArtifactReader> {
-    if (process.platform !== "darwin" && host === systemHost)
+    environment: Readonly<NodeJS.ProcessEnv>,
+    host?: NativeDmgHost,
+  ) {
+    // The system host mounts through this host's hdiutil.
+    if (HOST_PLATFORM.platform !== "darwin" && host === undefined)
       throw new ArtifactReaderFailure(
         "unavailable",
         "Native DMG traversal is available only on macOS",
       );
-    const reader = new NativeDmgArtifactReader(path, host);
-    await reader.attach(signal);
-    return reader;
+    this.host = host ?? createSystemHost(environment);
   }
 
-  async *entries(signal?: AbortSignal): AsyncIterable<ArtifactEntry> {
-    if (this.#directory === undefined)
+  async *entries(
+    signal?: AbortSignal,
+    options?: ArtifactTraversalOptions,
+  ): AsyncIterable<ArtifactEntry> {
+    await this.#ensureAttached(signal);
+    const directory = this.#directory;
+    if (directory === undefined)
       throw new ArtifactReaderFailure("unavailable", "DMG is not attached");
+    if (this.#checksumAbsent)
+      options?.onCoverage?.({
+        status: "complete",
+        limitations: [DMG_CHECKSUM_ABSENT_LIMITATION],
+      });
     const prefix = basename(this.path);
-    for await (const entry of this.#directory.entries(signal))
-      yield { ...entry, path: `${prefix}/${entry.path}` };
+    // The attached directory declares its own coverage; silence stays unknown.
+    const entries = declaredArtifactEntries(directory, signal, {
+      onCoverage: (coverage) => options?.onCoverage?.(coverage),
+      onOmission: (omission) =>
+        options?.onOmission?.({
+          ...omission,
+          path: `${prefix}/${omission.path}`,
+        }),
+    })[Symbol.asyncIterator]();
+    try {
+      for (;;) {
+        if (this.#closed)
+          throw new ArtifactReaderFailure(
+            "unavailable",
+            "DMG reader is closed",
+          );
+        const next = await this.#trackDirectoryOperation(() => entries.next());
+        if (this.#closed)
+          throw new ArtifactReaderFailure(
+            "unavailable",
+            "DMG reader is closed",
+          );
+        if (next.done) return;
+        yield { ...next.value, path: `${prefix}/${next.value.path}` };
+      }
+    } finally {
+      await entries.return?.();
+    }
   }
 
-  open(entry: ArtifactEntry, signal?: AbortSignal): Promise<Readable> {
-    if (this.#directory === undefined)
-      return Promise.reject(
-        new ArtifactReaderFailure("unavailable", "DMG is not attached"),
-      );
-    return this.#directory.open(entry, signal);
+  async open(entry: ArtifactEntry, signal?: AbortSignal): Promise<Readable> {
+    await this.#ensureAttached(signal);
+    const directory = this.#directory;
+    if (directory === undefined)
+      throw new ArtifactReaderFailure("unavailable", "DMG is not attached");
+    return this.#trackDirectoryOperation(() => directory.open(entry, signal));
   }
 
   provenance(): readonly ArtifactCommand[] {
     return structuredClone(this.#provenance);
   }
 
-  async close(): Promise<void> {
-    let detachFailure: unknown;
+  close(): Promise<void> {
+    this.#closed = true;
+    this.#closePromise ??= this.#closeOwnedResources().catch(
+      (cause: unknown) => {
+        this.#closePromise = undefined;
+        throw cause;
+      },
+    );
+    return this.#closePromise;
+  }
+
+  async #closeOwnedResources(): Promise<void> {
+    await this.#initialization?.catch(() => undefined);
+    await Promise.allSettled(this.#activeDirectoryOperations);
+    await this.#closeVerificationProbeHandle();
+    await this.#closeMountedDirectory();
+    // An hdiutil whose cleanup failed may still change attachments, so it is
+    // released before detaching.
+    const retained = await this.#releaseRetainedCommands();
+    if (retained !== undefined)
+      throw ArtifactReaderFailure.withCleanup(retained.cause, retained.cleanup);
+    let detachFailure = await this.#detachOwnedDevices();
+    if (
+      this.#devices.length === 0 &&
+      this.#mountRoot !== undefined &&
+      !this.#attachMayHaveMounted
+    )
+      await rm(this.#mountRoot, { recursive: true, force: true }).then(
+        () => {
+          this.#mountRoot = undefined;
+          this.#directory = undefined;
+        },
+        (cause: unknown) => {
+          detachFailure ??= cause;
+        },
+      );
+    if (this.#attachMayHaveMounted) {
+      detachFailure ??= new Error(
+        this.#ownershipUncertainty ??
+          "hdiutil attachment ownership remains unknown",
+      );
+    }
+    // Detach and inventory commands run during close can be retained too.
+    const retainedDuringClose = await this.#releaseRetainedCommands();
+    if (detachFailure === undefined && retainedDuringClose !== undefined)
+      throw ArtifactReaderFailure.withCleanup(
+        retainedDuringClose.cause,
+        retainedDuringClose.cleanup,
+      );
+    if (detachFailure !== undefined)
+      throw new ArtifactReaderFailure(
+        "unavailable",
+        `DMG detach or mount-root cleanup failed for ${JSON.stringify(this.path)}: ${errorMessage(detachFailure)}`,
+        {
+          cause: detachFailure,
+          cleanup: {
+            reason: errorMessage(detachFailure),
+            resources: [
+              ...this.#devices.map((device) => `DMG device ${device}`),
+              ...(this.#attachMayHaveMounted
+                ? [
+                    `DMG attachment ownership unknown at mount root ${this.#mountRoot ?? this.path}`,
+                  ]
+                : []),
+              ...(this.#mountRoot === undefined
+                ? []
+                : [`DMG mount root ${this.#mountRoot}`]),
+              ...(retainedDuringClose?.cleanup.resources ?? []),
+            ],
+          },
+        },
+      );
+  }
+
+  /** Retry hdiutil processes whose cleanup failed; report any that remain. */
+  async #releaseRetainedCommands(): Promise<
+    | {
+        readonly cause: unknown;
+        readonly cleanup: ReturnType<
+          typeof ArtifactReaderFailure.cleanupObservation
+        >;
+      }
+    | undefined
+  > {
+    try {
+      await this.host.close?.();
+      return undefined;
+    } catch (cause: unknown) {
+      return {
+        cause,
+        cleanup: ArtifactReaderFailure.cleanupObservation(
+          cause,
+          "hdiutil process",
+        ),
+      };
+    }
+  }
+
+  async #closeVerificationProbeHandle(): Promise<void> {
+    const owner = this.#verificationProbeHandle;
+    if (owner === undefined) return;
+    try {
+      await owner.close();
+      this.#verificationProbeHandle = undefined;
+    } catch (cause: unknown) {
+      throw ArtifactReaderFailure.withCleanup(
+        cause,
+        ArtifactReaderFailure.cleanupObservation(
+          cause,
+          `DMG verification target descriptor ${this.path}`,
+        ),
+      );
+    }
+  }
+
+  async #detachOwnedDevices(): Promise<unknown> {
+    let detachFailure = await this.#reconcileAttachState();
     let remainingDevices: string[] = [];
     for (const device of [...this.#devices].reverse()) {
       const failure = await this.#detach(device);
@@ -146,13 +425,10 @@ export class NativeDmgArtifactReader implements ArtifactReader {
         detachFailure ??= failure;
       }
     }
-    // Detaching a synthesized APFS container also ejects the image that backs
-    // it, so a device whose own detach failed may be gone by the end of the
-    // pass, and hdiutil can list an ejected device or report busy briefly.
-    // Only a device that stays attached through every recheck is a failure.
+    // APFS container detach may briefly leave its backing image listed.
     for (const delayMs of DETACH_SETTLE_DELAYS_MS) {
       if (remainingDevices.length === 0) break;
-      await (this.host.delay ?? systemHost.delay)?.(delayMs);
+      await (this.host.delay ?? delay)(delayMs);
       const stillAttached: string[] = [];
       for (const device of remainingDevices) {
         if (!(await this.#isAttached(device))) continue;
@@ -166,29 +442,33 @@ export class NativeDmgArtifactReader implements ArtifactReader {
     }
     if (remainingDevices.length === 0) detachFailure = undefined;
     this.#devices = remainingDevices.reverse();
-    if (this.#devices.length === 0 && this.#mountRoot !== undefined)
-      await rm(this.#mountRoot, { recursive: true, force: true }).then(
-        () => {
-          this.#mountRoot = undefined;
-          this.#directory = undefined;
-        },
-        (cause: unknown) => {
-          detachFailure ??= cause;
-        },
-      );
-    if (detachFailure !== undefined)
-      throw new ArtifactReaderFailure(
-        "unavailable",
-        `DMG detach or mount-root cleanup failed for ${JSON.stringify(this.path)}: ${failureMessage(detachFailure)}`,
-        { cause: detachFailure },
-      );
+    return detachFailure;
+  }
+
+  async #closeMountedDirectory(): Promise<void> {
+    if (this.#directory !== undefined) {
+      try {
+        await this.#directory.close();
+        this.#directory = undefined;
+      } catch (cause: unknown) {
+        const mountRoot = this.#mountRoot ?? this.path;
+        throw ArtifactReaderFailure.withCleanup(cause, {
+          reason: `DMG mounted directory remains owned: ${errorMessage(cause)}`,
+          resources: [
+            `DMG mounted directory at ${mountRoot}`,
+            `DMG mount root ${mountRoot}`,
+            ...this.#devices.map((device) => `DMG device ${device}`),
+          ],
+        });
+      }
+    }
   }
 
   /** Detach one device; return the failure only while it remains attached. */
   async #detach(device: string): Promise<unknown> {
     try {
       await runChecked(this.host, ["detach", device], undefined, {
-        timeoutMs: DETACH_TIMEOUT_MS,
+        timeoutMs: HDIUTIL_COMMAND_TIMEOUT_MS,
       });
       this.#provenance.push(command(["detach", device], ["mount"]));
       return undefined;
@@ -197,111 +477,378 @@ export class NativeDmgArtifactReader implements ArtifactReader {
     }
   }
 
-  /**
-   * Report whether hdiutil still lists a device; unknown state counts as
-   * attached. Like detach, this cleanup query runs after the inventory
-   * snapshot has captured provenance, so it is not recorded there.
-   */
+  async #reconcileAttachState(): Promise<unknown> {
+    if (!this.#attachMayHaveMounted) return undefined;
+    try {
+      await this.#resolveAttachOwnership();
+      return undefined;
+    } catch (cause: unknown) {
+      this.#ownershipUncertainty = errorMessage(cause);
+      return cause;
+    }
+  }
+
+  /** Treat unknown hdiutil state as attached during cleanup. */
   async #isAttached(device: string): Promise<boolean> {
     try {
-      const info = await runChecked(this.host, ["info", "-plist"], undefined, {
-        timeoutMs: DETACH_TIMEOUT_MS,
-      });
-      const parsed = infoOutputSchema.parse(parse(info.stdout));
-      return parsed.images.some((image) =>
+      const parsed = await this.#readInfo();
+      const isListed = parsed.images.some((image) =>
         image["system-entities"].some(
           (entity) => entity["dev-entry"] === device,
         ),
       );
+      if (isListed) {
+        this.#inventoryConfirmedDevices.add(device);
+        return true;
+      }
+      return !this.#inventoryConfirmedDevices.has(device);
     } catch {
       return true;
     }
   }
 
-  async attach(signal?: AbortSignal): Promise<void> {
-    await runChecked(this.host, ["verify", this.path], signal);
-    this.#provenance.push(command(["verify", this.path], ["read"]));
-    this.#mountRoot = await realpath(await mkdtemp(join(tmpdir(), "rea-dmg-")));
+  async #ensureAttached(signal?: AbortSignal): Promise<void> {
+    if (this.#closed)
+      throw new ArtifactReaderFailure("unavailable", "DMG reader is closed");
+    this.#initialization ??= this.#attach(signal);
+    await this.#initialization;
+    if (this.#closed)
+      throw new ArtifactReaderFailure("unavailable", "DMG reader is closed");
+  }
+
+  async #trackDirectoryOperation<Result>(
+    operation: () => Promise<Result>,
+  ): Promise<Result> {
+    if (this.#closed)
+      throw new ArtifactReaderFailure("unavailable", "DMG reader is closed");
+    const running = Promise.resolve().then(operation);
+    this.#activeDirectoryOperations.add(running);
     try {
-      const attached = await runChecked(
-        this.host,
-        [
-          "attach",
-          "-readonly",
-          "-nobrowse",
-          "-plist",
-          "-mountroot",
-          this.#mountRoot,
-          this.path,
-        ],
-        signal,
-      );
-      const parsed = attachOutputSchema.parse(parse(attached.stdout));
-      const devices = [
-        ...new Set(
-          parsed["system-entities"].map((entity) => entity["dev-entry"]),
-        ),
-      ];
-      // Detaching an observed whole disk also detaches its partitions. Do not
-      // subsequently detach the now-unavailable child devices.
-      this.#devices = devices.filter(
-        (device) =>
-          !devices.some(
-            (parent) =>
-              /^\/dev\/disk\d+$/u.test(parent) &&
-              device.startsWith(`${parent}s`) &&
-              /^\d+$/u.test(device.slice(parent.length + 1)),
-          ),
-      );
-      if (this.#devices.length === 0)
+      return await running;
+    } finally {
+      this.#activeDirectoryOperations.delete(running);
+    }
+  }
+
+  async #attach(signal?: AbortSignal): Promise<void> {
+    await this.#verify(signal);
+    const baseline = await this.#readInfo();
+    this.#baselineDevices = new Set(
+      baseline.images.flatMap((image) =>
+        image["system-entities"].map(({ "dev-entry": device }) => device),
+      ),
+    );
+    const mountRoot = await realpath(await mkdtemp(join(tmpdir(), "rea-dmg-")));
+    this.#mountRoot = mountRoot;
+    const arguments_ = [
+      "attach",
+      "-readonly",
+      "-nobrowse",
+      "-plist",
+      "-mountroot",
+      mountRoot,
+      this.path,
+    ];
+    try {
+      this.#attachMayHaveMounted = true;
+      const attached = await runChecked(this.host, arguments_, signal, {
+        timeoutMs: HDIUTIL_COMMAND_TIMEOUT_MS,
+      });
+      this.#provenance.push(command(arguments_, ["read", "mount"]));
+      this.#attachOutputReturned = true;
+      let parsed: NativeDmgAttachOutput;
+      try {
+        parsed = parseNativeDmgAttachOutput(attached.stdout);
+      } catch (cause: unknown) {
         throw new ArtifactReaderFailure(
-          "format",
+          "io",
+          "hdiutil returned a malformed attachment plist",
+          { cause },
+        );
+      }
+      if (parsed["system-entities"].length === 0)
+        throw new ArtifactReaderFailure(
+          "io",
           "hdiutil returned no attached devices",
         );
-      for (const entity of parsed["system-entities"])
-        if (
-          entity["mount-point"] !== undefined &&
-          !entity["mount-point"].startsWith(`${this.#mountRoot}/`)
-        )
-          throw new ArtifactReaderFailure(
-            "path",
-            "hdiutil mounted outside the owned root",
-          );
-      this.#provenance.push(
-        command(
-          [
-            "attach",
-            "-readonly",
-            "-nobrowse",
-            "-plist",
-            "-mountroot",
-            this.#mountRoot,
-            this.path,
-          ],
-          ["read", "mount"],
-        ),
-      );
-      this.#directory = new DirectoryArtifactReader(this.#mountRoot);
-    } catch (cause: unknown) {
-      let cleanupFailure: unknown;
-      try {
-        await this.close();
-      } catch (cleanupCause: unknown) {
-        cleanupFailure = cleanupCause;
-      }
-      if (cleanupFailure !== undefined)
+      this.#attachOutput = parsed;
+      const ownership = await this.#resolveAttachOwnership();
+      if (ownership !== "owned")
         throw new ArtifactReaderFailure(
-          "unavailable",
-          `DMG attach failed and cleanup could not detach every device: ${failureMessage(cause)}; cleanup: ${failureMessage(cleanupFailure)}`,
-          { cause: new AggregateError([cause, cleanupFailure]) },
+          ownership === "unknown" ? "unavailable" : "path",
+          ownership === "unknown"
+            ? `DMG attachment ownership is uncertain: ${this.#ownershipUncertainty ?? "no unique mount under the owned root"}`
+            : "hdiutil did not mount a new image beneath the owned root",
         );
+      this.#directory = new DirectoryArtifactReader(mountRoot);
+    } catch (cause: unknown) {
+      if (cause instanceof NativeDmgCommandFailure)
+        this.#provenance.push(
+          command(arguments_, ["read", "mount"], cause.exitCode),
+        );
+      if (cause instanceof NativeDmgCommandFailure && cause.stdout !== "") {
+        try {
+          this.#attachOutput = parseNativeDmgAttachOutput(cause.stdout);
+          this.#attachOutputReturned = true;
+        } catch {
+          // The original command failure remains primary; fresh info still recovers mounts.
+        }
+      }
+      if (cause instanceof NativeDmgCommandFailure && cause.processNotStarted) {
+        this.#attachMayHaveMounted = false;
+        this.#ownershipUncertainty = undefined;
+      }
+      if (
+        cause instanceof NativeDmgCommandFailure &&
+        cause.reason === "unavailable" &&
+        cause.exitCode !== null &&
+        (await existingImagePathListed(this.path, baseline))
+      )
+        throw new ArtifactReaderFailure("unavailable", cause.message, {
+          cause,
+          userMessage: DMG_EXISTING_ATTACHMENT_RECOVERY,
+        });
       throw cause;
     }
   }
+
+  async #verify(signal?: AbortSignal): Promise<void> {
+    const arguments_ = ["verify", this.path];
+    const deadline = performance.now() + HDIUTIL_COMMAND_TIMEOUT_MS;
+    for (let attempt = 0; ; attempt += 1) {
+      this.#throwIfVerificationCancelled(signal);
+      try {
+        await runChecked(this.host, arguments_, signal, {
+          timeoutMs: Math.max(1, Math.ceil(deadline - performance.now())),
+        });
+        this.#provenance.push(command(arguments_, ["read"]));
+        return;
+      } catch (cause: unknown) {
+        if (!(cause instanceof NativeDmgCommandFailure)) throw cause;
+        this.#provenance.push(command(arguments_, ["read"], cause.exitCode));
+        // No stored checksum (e.g. raw UDRW): attach with integrity unverified.
+        if (cause.checksumAbsent) {
+          this.#checksumAbsent = true;
+          return;
+        }
+        if (cause.unrecognizedImage) {
+          const unreadable = await this.#isUnreadableTarget(signal, cause);
+          this.#throwIfVerificationCancelled(signal);
+          if (unreadable)
+            throw new NativeDmgCommandFailure(
+              { reason: "io" },
+              cause.message,
+              cause.stdout,
+              {
+                cause: cause.cause,
+                ...(cause.exitCode === null
+                  ? {}
+                  : { exitCode: cause.exitCode }),
+              },
+            );
+        }
+        // An explicit resource refusal can outlast the initial settle window
+        // after image creation. Its retries share the existing command deadline;
+        // an ambiguous localized refusal keeps only the short diagnostic probe.
+        const delayMs =
+          cause.verifyDiagnostic === "Resource temporarily unavailable"
+            ? VERIFY_TRANSIENT_DELAY_MS
+            : VERIFY_UNKNOWN_SETTLE_DELAYS_MS[attempt];
+        // Retry only the producer's explicit transient diagnostic, or a localized
+        // refusal of a readable target that may be the same, before any mount.
+        if (
+          (cause.verifyDiagnostic !== "Resource temporarily unavailable" &&
+            !cause.unrecognizedImage) ||
+          delayMs === undefined ||
+          deadline - performance.now() <= delayMs
+        )
+          throw cause;
+        await (this.host.delay ?? delay)(delayMs);
+        this.#throwIfVerificationCancelled(signal);
+        if (performance.now() >= deadline) throw cause;
+      }
+    }
+  }
+
+  async #readInfo(): Promise<NativeDmgInfo> {
+    const info = await runChecked(this.host, ["info", "-plist"], undefined, {
+      timeoutMs: HDIUTIL_COMMAND_TIMEOUT_MS,
+    });
+    try {
+      return parseNativeDmgInfo(info.stdout);
+    } catch (cause: unknown) {
+      throw new ArtifactReaderFailure(
+        "io",
+        "hdiutil info -plist returned malformed image inventory",
+        { cause },
+      );
+    }
+  }
+
+  async #resolveAttachOwnership(): Promise<"owned" | "none" | "unknown"> {
+    const mountRoot = this.#mountRoot;
+    if (mountRoot === undefined)
+      throw invariantViolation(
+        "DMG mount root is unavailable for ownership discovery",
+      );
+    const ownership = resolveNativeDmgOwnership({
+      info: await this.#readInfo(),
+      ...(this.#attachOutput === undefined
+        ? {}
+        : { attachOutput: this.#attachOutput }),
+      attachOutputReturned: this.#attachOutputReturned,
+      mountRoot,
+      baselineDevices: this.#baselineDevices,
+    });
+    if (ownership.status === "owned") {
+      this.#devices = [...ownership.devices];
+      if (ownership.source === "info")
+        for (const device of ownership.devices)
+          this.#inventoryConfirmedDevices.add(device);
+      this.#attachMayHaveMounted = false;
+      this.#ownershipUncertainty = undefined;
+      return "owned";
+    }
+    if (ownership.status === "unknown") {
+      this.#ownershipUncertainty = ownership.reason;
+      return "unknown";
+    }
+    this.#attachMayHaveMounted = false;
+    this.#ownershipUncertainty = undefined;
+    this.#devices = [];
+    return "none";
+  }
+
+  #cancelledVerification(cause: unknown): NativeDmgCommandFailure {
+    return new NativeDmgCommandFailure(
+      { reason: "cancelled" },
+      "DMG operation cancelled",
+      "",
+      { cause },
+    );
+  }
+
+  #throwIfVerificationCancelled(signal: AbortSignal | undefined): void {
+    if (signal?.aborted === true)
+      throw this.#cancelledVerification(signal.reason);
+  }
+
+  async #isUnreadableTarget(
+    signal: AbortSignal | undefined,
+    primaryFailure: NativeDmgCommandFailure,
+  ): Promise<boolean> {
+    let handle: FileHandle;
+    try {
+      ({ handle } = await openRegularFile(this.path, {
+        symlinks: "follow",
+        ...(signal === undefined ? {} : { signal }),
+      }));
+    } catch (cause: unknown) {
+      if (cause instanceof RegularFileAdmissionFailure) {
+        this.#verificationProbeHandle = cause.owner;
+        const cancellation = regularFileCancellation(cause.cause);
+        const failure =
+          cancellation === undefined
+            ? primaryFailure
+            : this.#cancelledVerification(cancellation.reason);
+        throw ArtifactReaderFailure.withCleanup(
+          failure,
+          ArtifactReaderFailure.cleanupObservation(
+            cause.cleanupCause,
+            `DMG verification target descriptor ${this.path}`,
+          ),
+        );
+      }
+      const cancellation = regularFileCancellation(cause);
+      if (cancellation !== undefined)
+        throw this.#cancelledVerification(cancellation.reason);
+      if (cause instanceof NonRegularFileReadError) return false;
+      return classifyCommandFailure(cause, undefined).reason === "io";
+    }
+
+    const owner = new OwnedFileHandle(handle);
+    this.#verificationProbeHandle = owner;
+    try {
+      await owner.close();
+      this.#verificationProbeHandle = undefined;
+    } catch (cause: unknown) {
+      throw ArtifactReaderFailure.withCleanup(
+        signal?.aborted === true
+          ? this.#cancelledVerification(signal.reason)
+          : primaryFailure,
+        ArtifactReaderFailure.cleanupObservation(
+          cause,
+          `DMG verification target descriptor ${this.path}`,
+        ),
+      );
+    }
+    if (signal?.aborted === true)
+      throw this.#cancelledVerification(signal.reason);
+    return false;
+  }
 }
 
-const failureMessage = (cause: unknown): string =>
-  cause instanceof Error ? cause.message : String(cause);
+/** A path match supports recovery advice, never attachment ownership or byte identity. */
+const existingImagePathListed = async (
+  path: string,
+  info: NativeDmgInfo,
+): Promise<boolean> => {
+  let target: string;
+  try {
+    target = await realpath(path);
+  } catch {
+    return false;
+  }
+  for (const image of info.images) {
+    if (
+      image["image-path"] === undefined ||
+      image["system-entities"].length === 0
+    )
+      continue;
+    try {
+      if ((await realpath(image["image-path"])) === target) return true;
+    } catch {
+      // An unresolved path does not identify this image; keep checking other entries.
+    }
+  }
+  return false;
+};
+
+/**
+ * The facts an interrupted or failed owned command reports, in the shape the
+ * hdiutil classification reads: a deadline is ETIMEDOUT, and the stop signal
+ * and retained output come from the command's snapshot. A command that exited
+ * on its own with complete output keeps its exit status even when its cleanup
+ * failed afterwards, so a verify exit is still classified from its diagnostics.
+ */
+const commandFailureFacts = (cause: unknown): unknown => {
+  if (!(cause instanceof OwnedCommandFailure)) return cause;
+  const output =
+    cause.snapshot === null
+      ? undefined
+      : capturedProviderOutput(cause.snapshot);
+  const exitCode =
+    cause.reason === "process" &&
+    output !== undefined &&
+    !output.truncated &&
+    typeof output.exit_code === "number"
+      ? output.exit_code
+      : undefined;
+  return {
+    ...(exitCode === undefined ? {} : { exitCode }),
+    code:
+      cause.reason === "timeout"
+        ? "ETIMEDOUT"
+        : cause.reason === "output-limit"
+          ? "ENOBUFS"
+          : undefined,
+    ...(output?.signal == null ? {} : { signal: output.signal }),
+    ...(output === undefined
+      ? {}
+      : { stdout: output.stdout, stderr: output.stderr }),
+    message: cause.message,
+  };
+};
 
 const runChecked = async (
   host: NativeDmgHost,
@@ -314,17 +861,35 @@ const runChecked = async (
     result = await host.run(arguments_, signal, options);
   } catch (cause: unknown) {
     if (cause instanceof ArtifactReaderFailure) throw cause;
-    if (cause instanceof Error && cause.name === "AbortError")
-      throw new ArtifactReaderFailure("cancelled", "DMG operation cancelled", {
-        cause,
-      });
-    throw new ArtifactReaderFailure(
-      commandFailureReason(cause, arguments_[0]),
+    const stdout =
+      cause instanceof OwnedCommandFailure && cause.snapshot !== null
+        ? capturedProviderOutput(cause.snapshot).stdout
+        : "";
+    if (
+      cause instanceof OwnedCommandFailure &&
+      cause.reason === "cancelled" &&
+      cause.cancellation !== undefined
+    )
+      throw new NativeDmgCommandFailure(
+        { reason: "cancelled" },
+        "DMG operation cancelled",
+        stdout,
+        { cause, cancellation: cause.cancellation },
+      );
+    const facts = commandFailureFacts(cause);
+    const exitCode = processExitCode(facts);
+    throw new NativeDmgCommandFailure(
+      classifyCommandFailure(facts, arguments_[0]),
       `hdiutil ${arguments_[0] ?? "operation"} failed: ${describeCommandFailure(
-        cause,
+        facts,
         arguments_,
       )}`,
-      { cause },
+      stdout,
+      {
+        cause,
+        processNotStarted: launcherFailureOf(cause) !== undefined,
+        ...(exitCode === undefined ? {} : { exitCode }),
+      },
     );
   }
   if (result.exitCode !== 0) {
@@ -337,16 +902,17 @@ const runChecked = async (
       stdout: result.stdout,
       ...(result.stderr === undefined ? {} : { stderr: result.stderr }),
     };
-    const reason = commandFailureReason(failure, arguments_[0]);
+    const classification = classifyCommandFailure(failure, arguments_[0]);
     const details = describeCommandFailure(failure, arguments_);
     const unknownVerifyFailure =
-      arguments_[0] === "verify" && reason === "unavailable";
-    throw new ArtifactReaderFailure(
-      reason,
+      arguments_[0] === "verify" && classification.reason === "unavailable";
+    throw new NativeDmgCommandFailure(
+      classification,
       unknownVerifyFailure
         ? `hdiutil verify failed; captured diagnostics do not establish the failure cause: ${details}`
         : `hdiutil ${arguments_[0] ?? "operation"} failed: ${details}`,
-      result.cause === undefined ? undefined : { cause: result.cause },
+      result.stdout,
+      { cause: result.cause ?? failure, exitCode: result.exitCode },
     );
   }
   return { stdout: result.stdout, exitCode: 0 };
@@ -377,8 +943,11 @@ const describeCommandFailure = (
     const code = Reflect.get(cause, "code");
     if (typeof code === "number") fields.exitCode = code;
   }
-  if (cause instanceof ArtifactReaderFailure) fields.message = cause.message;
-  else if (cause instanceof Error) fields.message = cause.message;
+  if (cause instanceof Error) fields.message = cause.message;
+  else if (typeof cause === "object" && cause !== null) {
+    const message = Reflect.get(cause, "message");
+    if (typeof message === "string") fields.message = message;
+  }
   return JSON.stringify(fields);
 };
 
@@ -396,20 +965,29 @@ const processOutput = (cause: unknown, field: "stdout" | "stderr"): string => {
   return typeof value === "string" ? value : "";
 };
 
-const commandFailureReason = (
+const classifyCommandFailure = (
   cause: unknown,
   operation: string | undefined,
-): ArtifactReaderFailure["reason"] => {
-  if (typeof cause !== "object" || cause === null) return "unavailable";
+): NativeDmgFailureClassification => {
+  if (typeof cause !== "object" || cause === null)
+    return { reason: "unavailable" };
   const code = Reflect.get(cause, "code");
   const exitCode = Reflect.get(cause, "exitCode");
-  if (typeof code === "number" || typeof exitCode === "number")
-    return operation === "verify" ? verifyFailureReason(cause) : "unavailable";
+  if (typeof code === "number" || typeof exitCode === "number") {
+    if (operation !== "verify") return { reason: "unavailable" };
+    return classifyVerifyFailure(
+      processOutput(cause, "stdout"),
+      processOutput(cause, "stderr"),
+    );
+  }
   if (code === "ENOENT") {
     const syscall = Reflect.get(cause, "syscall");
-    return typeof syscall === "string" && syscall.startsWith("spawn")
-      ? "unavailable"
-      : "io";
+    return {
+      reason:
+        typeof syscall === "string" && syscall.startsWith("spawn")
+          ? "unavailable"
+          : "io",
+    };
   }
   if (
     code === "EACCES" ||
@@ -422,20 +1000,35 @@ const commandFailureReason = (
     code === "EMFILE" ||
     code === "ENFILE"
   )
-    return "io";
-  return "unavailable";
+    return { reason: "io" };
+  return { reason: "unavailable" };
+};
+
+const classifyVerifyFailure = (
+  stdout: string,
+  stderr: string,
+): NativeDmgFailureClassification => {
+  const diagnostic = verifyFailureDiagnostic(stdout, stderr);
+  const reason = verifyFailureReason(diagnostic);
+  const untranslated =
+    reason === undefined
+      ? untranslatedVerifyFailure(stdout, stderr)
+      : undefined;
+  return {
+    ...untranslated,
+    reason: reason ?? untranslated?.reason ?? "unavailable",
+    ...(diagnostic === undefined ? {} : { verifyDiagnostic: diagnostic }),
+  };
 };
 
 const verifyFailureReason = (
-  cause: unknown,
-): ArtifactReaderFailure["reason"] => {
-  const diagnostic = verifyFailureDiagnostic(
-    processOutput(cause, "stdout"),
-    processOutput(cause, "stderr"),
-  );
+  diagnostic: string | undefined,
+): ArtifactReaderFailure["reason"] | undefined => {
   switch (diagnostic) {
+    // hdiutil follows AppleLanguages, so en-GB and en-AU spell it "recognised".
     case "image not recognized":
-      return "format";
+    case "image not recognised":
+      return "unsupported";
     case "invalid checksum":
     case "image data corrupted":
       return "integrity";
@@ -443,8 +1036,10 @@ const verifyFailureReason = (
     case "Permission denied":
     case "Input/output error":
       return "io";
-    default:
+    case "Resource temporarily unavailable":
       return "unavailable";
+    default:
+      return undefined;
   }
 };
 
@@ -453,21 +1048,45 @@ const verifyFailureDiagnostic = (
   stderr: string,
 ): string | undefined => {
   const prefix = "hdiutil: verify failed - ";
-  return `${stdout}\n${stderr}`
-    .split(/\r?\n/u)
-    .map((line) => line.trim())
+  return outputLines(stdout, stderr)
     .find((line) => line.startsWith(prefix))
     ?.slice(prefix.length);
 };
 
+// hdiutil localizes the trailing failure reason but not its own status lines.
+const INVALID_CHECKSUM_LINE = /^hdiutil: verify: checksum of ".*" is INVALID$/u;
+const NO_CHECKSUM_LINE = /^hdiutil: verify: ".*" has no checksum\.$/u;
+const UNRECOGNIZED_IMAGE_LINE =
+  /^hdiutil: verify: unable to recognize ".*" as a disk image\./u;
+
+const untranslatedVerifyFailure = (
+  stdout: string,
+  stderr: string,
+): NativeDmgFailureClassification | undefined => {
+  const lines = outputLines(stdout, stderr);
+  if (lines.some((line) => INVALID_CHECKSUM_LINE.test(line)))
+    return { reason: "integrity" };
+  if (lines.some((line) => NO_CHECKSUM_LINE.test(line)))
+    return { reason: "unavailable", checksumAbsent: true };
+  // Malformed, unreadable and transiently busy targets all produce this line;
+  // only the localized reason distinguishes them, so the cause stays unknown.
+  if (lines.some((line) => UNRECOGNIZED_IMAGE_LINE.test(line)))
+    return { reason: "unavailable", unrecognizedImage: true };
+  return undefined;
+};
+
+const outputLines = (stdout: string, stderr: string): string[] =>
+  `${stdout}\n${stderr}`.split(/\r?\n/u).map((line) => line.trim());
+
 const command = (
   arguments_: readonly string[],
   effects: ArtifactCommand["effects"],
+  exitCode: number | null = 0,
 ): ArtifactCommand => ({
   tool: "/usr/bin/hdiutil",
   arguments: [...arguments_],
   tool_version: null,
   executable_sha256: null,
-  exit_code: 0,
+  exit_code: exitCode,
   effects,
 });

@@ -1,57 +1,113 @@
-import type { WebSourceLocationArtifactPort } from "../../application/WebSourceLocationPorts.js";
-import type { WebScriptArtifactPort } from "../../application/WebScriptArtifactPort.js";
-import type { ExecutionOptions } from "../../application/AnalysisProvider.js";
-import { readStableArtifact } from "../../artifacts/readStableArtifact.js";
 import {
-  WEB_SOURCE_MAP_LIMITS,
-  type WebSourceLocationInput,
-} from "../../domain/webSourceLocation.js";
+  selectedSourceMapLimits,
+  sourceMapBudgetLimit,
+  sourceMapLimitRecovery,
+} from "../../domain/sourceMapLimits.js";
+import type { WebSourceLocationArtifactPort } from "../../ports/WebSourceLocationPorts.js";
+import type { WebScriptArtifactPort } from "../../ports/WebScriptArtifactPort.js";
+import type { ExecutionOptions } from "../../ports/AnalysisProvider.js";
+import type { ArtifactResourceScope } from "../../resources/index.js";
+import type { WebSourceLocationInput } from "../../domain/webSourceLocation.js";
 import { err, ok } from "../../domain/result.js";
-import { LocalWebScriptArtifacts } from "./LocalWebScriptArtifacts.js";
-import { decodeWebArtifact, webArtifactReadError } from "./WebArtifactReads.js";
+import { WebArtifactCleanup } from "../WebArtifactCleanup.js";
+import {
+  decodeWebArtifact,
+  WebArtifactAcquisition,
+  webArtifactReadError,
+} from "./WebArtifactReads.js";
 
 /** Read one verified capture source and the caller-selected map, without fetching. */
 export class LocalWebSourceLocationArtifacts implements WebSourceLocationArtifactPort {
+  readonly scripts: WebScriptArtifactPort;
+  readonly #cleanup: WebArtifactCleanup;
+
   constructor(
-    readonly scripts: WebScriptArtifactPort = new LocalWebScriptArtifacts(
-      "trace_web_source_location",
-    ),
-  ) {}
+    scripts?: WebScriptArtifactPort,
+    resources?: ArtifactResourceScope,
+  ) {
+    this.#cleanup = new WebArtifactCleanup(
+      "web-source-location-artifacts",
+      resources,
+      scripts,
+    );
+    this.scripts = this.#cleanup.scripts;
+  }
+
+  async close(): Promise<void> {
+    return this.#cleanup.close();
+  }
 
   /** Preserve actual map identity separately from the selected deployment URL. */
   async load(input: WebSourceLocationInput, options?: ExecutionOptions) {
-    const loaded = await this.scripts.load(input, options);
-    if (!loaded.ok) return loaded;
+    const acquisition = new WebArtifactAcquisition();
     try {
-      const data = await readStableArtifact(
-        input.source_map.path,
-        WEB_SOURCE_MAP_LIMITS.mapBytes,
-        options?.signal,
+      return await this.#cleanup.resources.run(() =>
+        this.#load(input, acquisition, options),
       );
-      return ok({
-        ...loaded.value,
-        sourceMap: {
-          file: {
-            path: input.source_map.path,
-            sha256: data.sha256,
-            bytes: data.bytes.length,
-          },
-          url: input.source_map.url,
-          text: decodeWebArtifact(data.bytes),
-        },
-      });
     } catch (cause: unknown) {
       return err(
-        webArtifactReadError(
-          cause,
-          {
-            operation: "trace_web_source_location",
-            field: ["source_map", "path"],
-            targetPath: input.source_map.path,
-          },
-          options?.signal,
+        acquisition.retain(
+          webArtifactReadError(
+            cause,
+            {
+              operation: "trace_web_source_location",
+              field: ["source_map", "path"],
+              targetPath: input.source_map.path,
+              callerSelected: true,
+              limitRecovery: sourceMapLimitRecovery(
+                "map_bytes",
+                selectedSourceMapLimits(input.source_map_limits).mapBytes,
+              ),
+              limit: (failure) =>
+                failure.boundary === "file-size"
+                  ? sourceMapBudgetLimit(
+                      "map_bytes",
+                      selectedSourceMapLimits(input.source_map_limits).mapBytes,
+                      failure.observedBytes !== undefined &&
+                        failure.observedBytes <= BigInt(Number.MAX_SAFE_INTEGER)
+                        ? Number(failure.observedBytes)
+                        : undefined,
+                    )
+                  : undefined,
+            },
+            options?.signal,
+          ),
         ),
       );
     }
+  }
+
+  async #load(
+    input: WebSourceLocationInput,
+    acquisition: WebArtifactAcquisition,
+    options?: ExecutionOptions,
+  ) {
+    const loaded = await this.scripts.load(input, options);
+    if (!loaded.ok) return loaded;
+    acquisition.record(
+      "manifest",
+      loaded.value.manifestFile,
+      "manifest-validated",
+    );
+    acquisition.record("source", loaded.value.sourceFile, "source-verified");
+    const data = await acquisition.read(
+      "source-map",
+      input.source_map.path,
+      selectedSourceMapLimits(input.source_map_limits).mapBytes,
+      options?.signal,
+      this.#cleanup.resources,
+    );
+    return ok({
+      ...loaded.value,
+      sourceMap: {
+        file: {
+          path: input.source_map.path,
+          sha256: data.sha256,
+          bytes: data.bytes.length,
+        },
+        url: input.source_map.url,
+        text: decodeWebArtifact(data.bytes),
+      },
+    });
   }
 }

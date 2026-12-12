@@ -1,212 +1,260 @@
-import {
-  link,
-  lstat,
-  mkdtemp,
-  open,
-  readFile,
-  realpath,
-  rename,
-  rm,
-  type FileHandle,
-} from "node:fs/promises";
-import { basename, dirname, resolve } from "node:path";
-
 import { EvidenceFileError } from "../domain/evidenceErrors.js";
-import { AnalysisCancelledError } from "../domain/analysisErrorCore.js";
+import { isAbortOf } from "../process/SignalAbort.js";
+import {
+  AnalysisCancelledError,
+  type AnalysisInputError,
+  AnalysisResourceConstraintError,
+  cancelledBy,
+  carriedReason,
+} from "../domain/analysisErrorCore.js";
+import { AnalysisError } from "../domain/analysisErrorBase.js";
+import { childFailureDiagnostics } from "../domain/analysisErrorProjection.js";
 import { err, ok, type Result } from "../domain/result.js";
+import {
+  JsonInputPhysicalReadFailure,
+  JsonInputCancellationFailure,
+  readJsonInputFile,
+  readJsonObjectFile,
+  type JsonObjectMemberReader,
+} from "./JsonInputFile.js";
+import { NonRegularFileReadError } from "../filesystem/RegularFile.js";
+import {
+  RegularFileCleanupFailure,
+  regularFileCancellation,
+} from "../filesystem/OwnedRegularFile.js";
+import {
+  bindRegularFileCleanup,
+  regularFileCleanupLeases,
+} from "../process/RegularFileRead.js";
+import {
+  type ArtifactResourceScope,
+  ArtifactReaderFailure,
+  type AnalysisCleanupLease,
+  fileAccessFailureReason,
+} from "../resources/index.js";
+import { absoluteCallerPath } from "../filesystem/callerPath.js";
+import { errorMessage } from "../kernel/errorMessage.js";
 
-/** Request control and its owning operation for an interruptible atomic write. */
-export interface TextWriteCancellation {
-  readonly signal: AbortSignal;
-  readonly operation: string;
-}
+// The JSON read owner records the exact leases it binds; consumers never
+// infer cleanup ownership from matching resource labels.
+const jsonReadLeases = new WeakMap<
+  EvidenceFileError,
+  readonly AnalysisCleanupLease[]
+>();
+export const jsonFileReadCleanupLeases = (
+  error: EvidenceFileError,
+): readonly AnalysisCleanupLease[] | undefined => jsonReadLeases.get(error);
+const rememberJsonReadCleanup = (
+  error: EvidenceFileError,
+  cause: unknown,
+): void => {
+  const leases = regularFileCleanupLeases(cause);
+  if (leases !== undefined) jsonReadLeases.set(error, leases);
+};
 
-type TextWriteResult<Failure = EvidenceFileError | AnalysisCancelledError> =
-  Result<{ readonly path: string; readonly bytes: number }, Failure>;
-
-/** Read JSON data from a regular file at the caller-supplied path. */
+/** Read JSON data without changing the caller's existing data-only contract. */
 export const readJsonFile = async (
   path: string,
-): Promise<Result<unknown, EvidenceFileError>> => {
-  const requestedPath = resolve(path);
-  try {
-    const canonicalPath = await realpath(requestedPath);
-    const stats = await lstat(canonicalPath);
-    if (!stats.isFile())
-      return err(
-        new EvidenceFileError("read", "not-file", { path: requestedPath }),
+  signal?: AbortSignal,
+  resources?: ArtifactResourceScope,
+  operation = "read_evidence_file",
+): Promise<Result<unknown, JsonFileReadFailure>> => {
+  const read = await readJsonFileWithSource(path, signal, resources, operation);
+  return read.ok ? ok(read.value.data) : read;
+};
+
+/** Read data and the absolute selected path at the same owning regular-file boundary. */
+export const readJsonFileWithSource = (
+  path: string,
+  signal?: AbortSignal,
+  resources?: ArtifactResourceScope,
+  operation = "read_evidence_file",
+): Promise<
+  Result<{ readonly data: unknown; readonly path: string }, JsonFileReadFailure>
+> =>
+  readJsonFileInput(
+    path,
+    async (selected) => {
+      const read = await readJsonInputFile(
+        selected,
+        operation,
+        signal,
+        resources,
       );
-    const encoded = await readFile(canonicalPath);
-    let decoded: unknown;
-    try {
-      decoded = JSON.parse(
-        new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
-          encoded,
+      return read.ok ? ok({ data: read.value, path: selected }) : read;
+    },
+    signal,
+    operation,
+  );
+
+/** Read selected JSON members through the same regular-file error boundary. */
+export const readJsonObjectMembersFile = (
+  path: string,
+  scans: readonly ReadonlyMap<string, JsonObjectMemberReader>[],
+  signal?: AbortSignal,
+  resources?: ArtifactResourceScope,
+  operation = "read_evidence_file",
+): Promise<Result<void, JsonFileReadFailure>> =>
+  readJsonFileInput(
+    path,
+    (selected) =>
+      readJsonObjectFile(selected, operation, scans, signal, resources),
+    signal,
+    operation,
+  );
+
+type JsonFileReadFailure =
+  | EvidenceFileError
+  | AnalysisResourceConstraintError
+  | AnalysisCancelledError;
+type DecodedJsonInput<Value> = Result<
+  Value,
+  AnalysisInputError | AnalysisResourceConstraintError
+>;
+
+const readJsonFileInput = async <Value>(
+  path: string,
+  read: (selected: string) => Promise<DecodedJsonInput<Value>>,
+  signal?: AbortSignal,
+  operation = "read_evidence_file",
+): Promise<Result<Value, JsonFileReadFailure>> => {
+  const requestedPath = absoluteCallerPath(path);
+  try {
+    return decodedJsonFileResult(await read(requestedPath), requestedPath);
+  } catch (cause: unknown) {
+    // Caller reasons are opaque, including instances of lifecycle failure types.
+    if (signal?.aborted === true && cause === signal.reason)
+      return err(cancelledBy(operation, carriedReason(cause)));
+    if (cause instanceof RegularFileCleanupFailure)
+      return err(
+        jsonFileCleanupError(
+          cause as RegularFileCleanupFailure<DecodedJsonInput<Value>>,
+          requestedPath,
+          operation,
+          signal,
         ),
       );
-    } catch (cause: unknown) {
-      return err(
-        new EvidenceFileError("read", "invalid-json", {
-          cause,
-          path: requestedPath,
-        }),
-      );
-    }
-    return ok(decoded);
-  } catch (cause: unknown) {
-    return err(
-      new EvidenceFileError("read", missingOrIo(cause), {
+    if (cause instanceof ArtifactReaderFailure && cause.cleanup !== undefined) {
+      const primary =
+        cause.reason === "cancelled"
+          ? cancelledBy(
+              operation,
+              carriedReason(
+                cause.cancellation === undefined
+                  ? cause.cause
+                  : cause.cancellation.reason,
+              ),
+              { partialObservation: cause.partialObservation },
+            )
+          : undefined;
+      const error = new EvidenceFileError("read", "io", {
         cause,
         path: requestedPath,
-      }),
-    );
+        cleanup: cause.cleanup,
+        partialObservation: cause.partialObservation,
+        cleanupPrimary: primary,
+        ...(primary === undefined
+          ? {}
+          : childFailureDiagnostics({ primary_error: { error: primary } })),
+      });
+      bindRegularFileCleanup(cause, error);
+      rememberJsonReadCleanup(error, cause);
+      return err(error);
+    }
+    return err(jsonFileReadFailure(cause, requestedPath, operation, signal));
   }
 };
 
-/** Atomically write text to the caller-supplied path. */
-export const writeTextFile = async (
-  encoded: string,
+/** Parsing owns its typed refusal even when final descriptor cleanup fails. */
+const decodedJsonFileResult = <Value>(
+  decoded: DecodedJsonInput<Value>,
   path: string,
-  overwrite: boolean,
-): Promise<TextWriteResult<EvidenceFileError>> =>
-  writeTextParts([encoded], path, overwrite);
-
-/** Publish streamed text atomically unless cancellation wins before publication. */
-export function writeTextParts(
-  parts: Iterable<string>,
-  path: string,
-  overwrite: boolean,
-): Promise<TextWriteResult<EvidenceFileError>>;
-/** Pass request control to stop streamed generation before atomic publication. */
-export function writeTextParts(
-  parts: Iterable<string>,
-  path: string,
-  overwrite: boolean,
-  cancellation: TextWriteCancellation | undefined,
-): Promise<TextWriteResult>;
-export async function writeTextParts(
-  parts: Iterable<string>,
-  path: string,
-  overwrite: boolean,
-  cancellation?: TextWriteCancellation,
-): Promise<TextWriteResult> {
-  const requestedPath = resolve(path);
-  try {
-    assertWriteActive(cancellation);
-    const canonicalParent = await realpath(dirname(requestedPath));
-    const destination = resolve(canonicalParent, basename(requestedPath));
-    const existing = await lstat(destination).catch((cause: unknown) => {
-      if (fileErrorCode(cause) === "ENOENT") return undefined;
-      throw cause;
-    });
-    if (existing !== undefined) {
-      if (!overwrite)
-        return err(
-          new EvidenceFileError("write", "exists", { path: requestedPath }),
-        );
-      if (!existing.isFile() || existing.isSymbolicLink())
-        return err(
-          new EvidenceFileError("write", "not-file", { path: requestedPath }),
-        );
-    }
-    assertWriteActive(cancellation);
-    const bytes = await publishFile(
-      destination,
-      parts,
-      overwrite,
-      cancellation,
-    );
-    return ok({ path: requestedPath, bytes });
-  } catch (cause: unknown) {
-    if (
-      cancellation?.signal.aborted === true &&
-      cause instanceof AnalysisCancelledError &&
-      cause.operation === cancellation.operation
-    )
-      return err(cause);
-    if (!overwrite && fileErrorCode(cause) === "EEXIST")
-      return err(
-        new EvidenceFileError("write", "exists", {
-          cause,
-          path: requestedPath,
-        }),
-      );
-    return err(
-      new EvidenceFileError("write", missingOrIo(cause), {
-        cause,
-        path: requestedPath,
-      }),
-    );
-  }
-}
-
-/** A missing path or parent is a selection error, not a permission failure. */
-const missingOrIo = (cause: unknown): "missing" | "io" => {
-  const code = fileErrorCode(cause);
-  return code === "ENOENT" || code === "ENOTDIR" ? "missing" : "io";
-};
-
-const publishFile = async (
-  destination: string,
-  parts: Iterable<string>,
-  overwrite: boolean,
-  cancellation?: TextWriteCancellation,
-): Promise<number> => {
-  const stagingDirectory = await mkdtemp(
-    resolve(dirname(destination), ".rea-write-"),
+): Result<Value, JsonFileReadFailure> => {
+  if (decoded.ok) return decoded;
+  if (decoded.error instanceof AnalysisResourceConstraintError)
+    return err(decoded.error);
+  return err(
+    new EvidenceFileError("read", "invalid-json", {
+      cause:
+        decoded.error.cause ??
+        new SyntaxError(
+          decoded.error.issues[0]?.message ?? decoded.error.message,
+        ),
+      path,
+      ...(decoded.error.userMessage === undefined
+        ? {}
+        : { userMessage: decoded.error.userMessage }),
+      contentIssues: decoded.error.issues,
+    }),
   );
-  try {
-    const staged = resolve(stagingDirectory, "content");
-    const file = await open(staged, "wx", 0o600);
-    let bytes = 0;
-    try {
-      bytes = await writeStagedParts(file, parts, cancellation);
-      assertWriteActive(cancellation);
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    // Once submitted, the atomic publication can win a later cancellation race.
-    assertWriteActive(cancellation);
-    if (overwrite) await rename(staged, destination);
-    // A hard link publishes complete bytes atomically and cannot replace an existing name.
-    else await link(staged, destination);
-    return bytes;
-  } finally {
-    await rm(stagingDirectory, { recursive: true, force: true });
+};
+
+const jsonFileReadFailure = (
+  cause: unknown,
+  path: string,
+  operation: string,
+  signal?: AbortSignal,
+): JsonFileReadFailure => {
+  if (cause instanceof AnalysisResourceConstraintError) return cause;
+  if (cause instanceof JsonInputCancellationFailure)
+    return cancelledBy(operation, carriedReason(cause.reason));
+  if (cause instanceof JsonInputPhysicalReadFailure)
+    return new EvidenceFileError("read", "io", {
+      cause: cause.physicalCause,
+      path,
+    });
+  if (isAbortOf(cause, signal)) return cancelledBy(operation, signal);
+  return new EvidenceFileError(
+    "read",
+    cause instanceof NonRegularFileReadError
+      ? "not-file"
+      : fileAccessFailureReason(cause),
+    { cause, path },
+  );
+};
+
+/** Translate the physical outcome once, binding the resulting Result to its owner. */
+const jsonFileCleanupError = <Value>(
+  failure: RegularFileCleanupFailure<DecodedJsonInput<Value>>,
+  path: string,
+  operation: string,
+  signal?: AbortSignal,
+): EvidenceFileError => {
+  const cleanup = new EvidenceFileError("read", "io", {
+    cause: failure,
+    path,
+    cleanup: {
+      reason: errorMessage(failure.cleanupCause),
+      resources: [failure.path],
+    },
+  });
+  bindRegularFileCleanup(failure, cleanup);
+  rememberJsonReadCleanup(cleanup, failure);
+  const cancellation = regularFileCancellation(failure);
+  let primary: AnalysisError | undefined;
+  if (failure.outcome.kind === "failed") {
+    primary =
+      cancellation === undefined
+        ? jsonFileReadFailure(failure.outcome.cause, path, operation, signal)
+        : cancelledBy(operation, carriedReason(cancellation.reason));
+  } else {
+    const decoded = decodedJsonFileResult(failure.outcome.value, path);
+    if (!decoded.ok) primary = decoded.error;
+    else if (cancellation !== undefined)
+      primary = cancelledBy(operation, carriedReason(cancellation.reason));
   }
+  if (primary === undefined) return cleanup;
+  const combined = new EvidenceFileError("read", "io", {
+    path,
+    cause: new AggregateError(
+      [primary, cleanup],
+      "JSON read and cleanup failures",
+      { cause: primary },
+    ),
+    cleanupPrimary: primary,
+    cleanup: cleanup.cleanup,
+    ...childFailureDiagnostics({ primary_error: { error: primary } }),
+  }).bindCleanupDependencies([primary, cleanup]);
+  if (!primary.cleanupIncomplete) rememberJsonReadCleanup(combined, failure);
+  return combined;
 };
-
-const writeStagedParts = async (
-  file: FileHandle,
-  parts: Iterable<string>,
-  cancellation?: TextWriteCancellation,
-): Promise<number> => {
-  assertWriteActive(cancellation);
-  const iterator = parts[Symbol.iterator]();
-  let exhausted = false;
-  let bytes = 0;
-  try {
-    for (;;) {
-      assertWriteActive(cancellation);
-      const part = iterator.next();
-      if (part.done) exhausted = true;
-      assertWriteActive(cancellation);
-      if (part.done) return bytes;
-      await file.writeFile(part.value, { encoding: "utf8" });
-      bytes += Buffer.byteLength(part.value, "utf8");
-    }
-  } finally {
-    if (!exhausted) iterator.return?.();
-  }
-};
-
-const assertWriteActive = (cancellation?: TextWriteCancellation): void => {
-  if (cancellation?.signal.aborted === true)
-    throw new AnalysisCancelledError(cancellation.operation);
-};
-
-const fileErrorCode = (cause: unknown): unknown =>
-  typeof cause === "object" && cause !== null && "code" in cause
-    ? cause.code
-    : undefined;

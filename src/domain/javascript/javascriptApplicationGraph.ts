@@ -1,7 +1,18 @@
 import { z } from "zod";
-import { canonicalDigest, canonicalJson } from "../comparisonSemantics.js";
-import { compareCodePoints, uniqueSorted } from "../canonicalOrdering.js";
-import { freezeOwnedJsonSnapshotSteps } from "../immutableJson.js";
+import {
+  addSortedUniqueIssue as sortedUniqueIssue,
+  arrayContainerSchema,
+  parseElementSteps,
+} from "../zodCollectionSteps.js";
+import { canonicalJsonDigestSteps } from "../canonicalJsonDigestSteps.js";
+import { canonicalJson } from "../comparisonSemantics.js";
+import { digestCanonicalValue } from "../canonicalDigest.js";
+import { uniqueSorted, uniqueSortedBy } from "../canonicalOrdering.js";
+import { compareUnicodeCodePoints } from "../unicodeCodePointOrder.js";
+import {
+  freezeJsonSnapshot,
+  freezeOwnedJsonSnapshotSteps,
+} from "../immutableJson.js";
 
 import type {
   ApplicationGraphEvidence,
@@ -33,20 +44,13 @@ const limitKey = (
   limit: ApplicationGraphEvidence["coverage"]["limits"][number],
 ) => canonicalJson(limit, "JavaScript Application Graph");
 
-const normalizeLimits = (
-  limits: ApplicationGraphEvidence["coverage"]["limits"],
-): ApplicationGraphEvidence["coverage"]["limits"] =>
-  [...new Map(limits.map((limit) => [limitKey(limit), limit])).values()].sort(
-    (left, right) => compareCodePoints(limitKey(left), limitKey(right)),
-  );
-
 const normalizeEvidence = (
   evidence: ApplicationGraphEvidence,
 ): ApplicationGraphEvidence => ({
   ...evidence,
   coverage: {
     ...evidence.coverage,
-    limits: normalizeLimits(evidence.coverage.limits),
+    limits: uniqueSortedBy(evidence.coverage.limits, limitKey),
   },
   limitations: uniqueSorted(evidence.limitations),
   evidence_ids: uniqueSorted(evidence.evidence_ids),
@@ -59,60 +63,30 @@ const normalizeIdentity = (
     ? { ...identity, basis: uniqueSorted(identity.basis) }
     : identity;
 
-const nodeSemantic = (node: Pick<ApplicationNode, "kind" | "identity">) => ({
-  kind: node.kind,
-  identity: node.identity,
-});
-
 const nodeId = (node: Pick<ApplicationNode, "kind" | "identity">): string =>
-  `jag_node_${canonicalDigest(nodeSemantic(node), "JavaScript Application Graph")}`;
-
-const observationSemantic = (
-  nodeIdentifier: string,
-  observation: Omit<
-    z.infer<typeof applicationNodeObservationSchema>,
-    "observation_id"
-  >,
-) => ({ node_id: nodeIdentifier, ...observation });
+  `jag_node_${digestCanonicalValue(
+    { kind: node.kind, identity: node.identity },
+    "JavaScript Application Graph",
+  )}`;
 
 const observationId = (
   nodeIdentifier: string,
-  observation: Omit<
-    z.infer<typeof applicationNodeObservationSchema>,
-    "observation_id"
-  >,
+  observation: Omit<ApplicationNode["observations"][number], "observation_id">,
 ): string =>
-  `jag_observation_${canonicalDigest(
-    observationSemantic(nodeIdentifier, observation),
-  )}`;
+  `jag_observation_${digestCanonicalValue({ node_id: nodeIdentifier, ...observation })}`;
 
 type EdgeSemantic = Omit<ApplicationEdge, "edge_id">;
 
 const edgeId = (edge: EdgeSemantic): string =>
-  `jag_edge_${canonicalDigest(edge, "JavaScript Application Graph")}`;
+  `jag_edge_${digestCanonicalValue(edge, "JavaScript Application Graph")}`;
 
-const sortedUniqueIssue = (
-  values: readonly string[],
-  path: PropertyKey[],
-  label: string,
-  context: z.RefinementCtx,
-): void => {
-  for (let index = 1; index < values.length; index += 1) {
-    if (compareCodePoints(values[index - 1] ?? "", values[index] ?? "") < 0)
-      continue;
-    context.addIssue({
-      code: "custom",
-      message: `${label} must be sorted and unique by Unicode code point`,
-      path: [...path, index],
-    });
-    return;
-  }
-};
+/** The issue sink shared by schema refinement and stepwise checking. */
+type GraphIssueContext = Pick<z.RefinementCtx, "addIssue">;
 
 const checkEvidenceNormalization = (
   evidence: ApplicationGraphEvidence,
   path: PropertyKey[],
-  context: z.RefinementCtx,
+  context: GraphIssueContext,
 ): void => {
   sortedUniqueIssue(
     evidence.limitations,
@@ -140,6 +114,7 @@ const checkEvidenceNormalization = (
     "ast-static-analysis",
     "static-relationship-inference",
     "native-analysis-provider",
+    "managed-static-analysis",
   ].includes(evidence.authority);
   if (runtimeLocation && staticAuthority)
     context.addIssue({
@@ -147,6 +122,48 @@ const checkEvidenceNormalization = (
       message: "Static and native authorities cannot claim a runtime location",
       path: [...path, "location"],
     });
+};
+
+const sourceMapObservationMatchesIdentity = (
+  identity: Extract<
+    ApplicationNodeIdentity,
+    { readonly strategy: "source-map-original" }
+  >,
+  observation: ApplicationNode["observations"][number],
+): boolean => {
+  const { evidence, source_map_reference: reference } = observation;
+  const sourceDigests = [
+    observation.properties.content_sha256,
+    // Older graph producers used `source_sha256` for the same source-map fact.
+    observation.properties.source_sha256,
+  ];
+  const hasKnownSourceDigest = identity.source_sha256 !== null;
+  const sourceDigestMatches =
+    sourceDigests.every(
+      (digest) =>
+        digest === undefined ||
+        digest === null ||
+        digest === identity.source_sha256,
+    ) &&
+    (!hasKnownSourceDigest || sourceDigests.includes(identity.source_sha256));
+  const contentAvailabilityMatches =
+    (observation.properties.content_available !== true ||
+      hasKnownSourceDigest) &&
+    (observation.properties.content_available !== false ||
+      !hasKnownSourceDigest);
+  return (
+    sourceDigestMatches &&
+    contentAvailabilityMatches &&
+    reference !== null &&
+    evidence.state === "observed" &&
+    evidence.artifact.available &&
+    evidence.artifact.sha256 === identity.source_map_sha256 &&
+    reference.source_name === identity.original_source &&
+    reference.source_root === identity.source_root &&
+    evidence.location.available &&
+    evidence.location.value.kind === "artifact-path" &&
+    reference.map_path === evidence.location.value.path
+  );
 };
 
 const observationMatchesIdentity = (
@@ -162,11 +179,7 @@ const observationMatchesIdentity = (
       evidence.artifact.sha256 === identity.sha256
     );
   if (identity.strategy === "source-map-original")
-    return (
-      evidence.state === "observed" &&
-      evidence.artifact.available &&
-      evidence.artifact.sha256 === identity.source_map_sha256
-    );
+    return sourceMapObservationMatchesIdentity(identity, observation);
   if (identity.strategy === "canonical-path")
     return (
       evidence.artifact.available &&
@@ -191,6 +204,7 @@ const observationMatchesIdentity = (
       return false;
     const location = evidence.location.value;
     return (
+      evidence.evidence_ids.includes(identity.capture_evidence_id) &&
       location.capture_sha256 === identity.capture_sha256 &&
       [location.target_key, location.frame_key, location.script_key].includes(
         identity.runtime_key,
@@ -205,7 +219,7 @@ const observationMatchesIdentity = (
 const checkNode = (
   node: ApplicationNode,
   index: number,
-  context: z.RefinementCtx,
+  context: GraphIssueContext,
 ): void => {
   if (node.node_id !== nodeId(node))
     context.addIssue({
@@ -247,6 +261,22 @@ const checkNode = (
           "observation_id",
         ],
       });
+    if (
+      node.identity.strategy === "source-map-original" &&
+      !observationMatchesIdentity(node, observation)
+    )
+      context.addIssue({
+        code: "custom",
+        message:
+          "Source-map observation must retain its exact declaration and map location",
+        path: [
+          "nodes",
+          index,
+          "observations",
+          observationIndex,
+          "source_map_reference",
+        ],
+      });
     checkEvidenceNormalization(
       observation.evidence,
       ["nodes", index, "observations", observationIndex, "evidence"],
@@ -267,10 +297,18 @@ const checkNode = (
 
 type GraphRecord = z.infer<typeof javascriptApplicationGraphRecordSchema>;
 
-const checkGraphInvariants = (
-  graph: GraphRecord,
-  context: z.RefinementCtx,
+const checkGraphContent = (
+  graph: JavaScriptApplicationGraphInput,
+  context: GraphIssueContext,
 ): void => {
+  const steps = checkGraphContentSteps(graph, context);
+  while (steps.next().done !== true);
+};
+
+function* checkGraphContentSteps(
+  graph: JavaScriptApplicationGraphInput,
+  context: GraphIssueContext,
+): Generator<void, void> {
   sortedUniqueIssue(
     graph.root_node_ids,
     ["root_node_ids"],
@@ -316,9 +354,12 @@ const checkGraphInvariants = (
         message: "Root identifier must name a graph node",
         path: ["root_node_ids"],
       });
-  for (const [index, node] of graph.nodes.entries())
+  for (const [index, node] of graph.nodes.entries()) {
+    if (index % 64 === 0) yield;
     checkNode(node, index, context);
+  }
   for (const [index, edge] of graph.edges.entries()) {
+    if (index % 64 === 0) yield;
     const { edge_id: identifier, ...semantic } = edge;
     if (identifier !== edgeId(semantic))
       context.addIssue({
@@ -357,11 +398,17 @@ const checkGraphInvariants = (
       context,
     );
   }
+}
 
+const checkGraphInvariants = (
+  graph: GraphRecord,
+  context: GraphIssueContext,
+): void => {
+  checkGraphContent(graph, context);
   const { graph_id: identifier, ...semantic } = graph;
   if (
     identifier !==
-    `jag_${canonicalDigest(semantic, "JavaScript Application Graph")}`
+    `jag_${digestCanonicalValue(semantic, "JavaScript Application Graph")}`
   )
     context.addIssue({
       code: "custom",
@@ -374,23 +421,41 @@ const checkGraphInvariants = (
 export const javascriptApplicationGraphSchema =
   javascriptApplicationGraphRecordSchema.superRefine(checkGraphInvariants);
 
+const javascriptApplicationGraphContentSchema =
+  javascriptApplicationGraphInputSchema.superRefine(checkGraphContent);
+
 /** Fully validated JavaScript Application Graph. */
 export type JavaScriptApplicationGraph = z.infer<
   typeof javascriptApplicationGraphSchema
 >;
 
+export type ApplicationGraphComparisonSource = {
+  readonly evidenceId: string;
+  readonly rootArtifactSha256: string;
+  readonly graph: JavaScriptApplicationGraph;
+};
+
 /** Build one normalized application entity and derive all semantic IDs. */
 export const createJavaScriptApplicationNode = (
   input: unknown,
+  qualifyEvidence?: (
+    evidence: ApplicationGraphEvidence,
+  ) => ApplicationGraphEvidence,
 ): ApplicationNode => {
   const parsed = applicationNodeInputSchema.parse(input);
+  // These properties are newly parsed and exclusively owned. Authenticate
+  // them before the observation/node schemas and final graph validate again.
+  for (const observation of parsed.observations)
+    freezeJsonSnapshot(observation.properties);
   const identity = normalizeIdentity(parsed.identity);
   const identifier = nodeId({ kind: parsed.kind, identity });
   const observations = parsed.observations
     .map((observation) => {
       const semantic = {
         ...observation,
-        evidence: normalizeEvidence(observation.evidence),
+        evidence: normalizeEvidence(
+          qualifyEvidence?.(observation.evidence) ?? observation.evidence,
+        ),
         identifier_strategy: OBSERVATION_IDENTIFIER_STRATEGY,
       };
       return applicationNodeObservationSchema.parse({
@@ -399,7 +464,7 @@ export const createJavaScriptApplicationNode = (
       });
     })
     .sort((left, right) =>
-      compareCodePoints(left.observation_id, right.observation_id),
+      compareUnicodeCodePoints(left.observation_id, right.observation_id),
     );
   return applicationNodeSchema.parse({
     node_id: identifier,
@@ -409,14 +474,57 @@ export const createJavaScriptApplicationNode = (
   });
 };
 
+/** Merge authenticated entities, retaining every distinct observation. */
+export const mergeJavaScriptApplicationNodes = (
+  nodes: readonly ApplicationNode[],
+): ApplicationNode[] => {
+  const groups = new Map<
+    string,
+    {
+      node: ApplicationNode;
+      observations: Map<string, ApplicationNode["observations"][number]>;
+    }
+  >();
+  for (const node of nodes) {
+    let group = groups.get(node.node_id);
+    if (group === undefined) {
+      group = { node, observations: new Map() };
+      groups.set(node.node_id, group);
+    } else if (
+      node.kind !== group.node.kind ||
+      canonicalJson(node.identity) !== canonicalJson(group.node.identity)
+    ) {
+      throw new TypeError("Colliding JAG node identifiers disagree");
+    }
+    for (const observation of node.observations)
+      group.observations.set(observation.observation_id, observation);
+  }
+  return [...groups.values()].map(({ node, observations }) =>
+    createJavaScriptApplicationNode({
+      kind: node.kind,
+      identity: node.identity,
+      observations: [...observations.values()].map(
+        ({ observation_id: _id, identifier_strategy: _strategy, ...value }) =>
+          value,
+      ),
+    }),
+  );
+};
+
 /** Build one normalized directed relationship and derive its semantic ID. */
 export const createJavaScriptApplicationEdge = (
   input: unknown,
+  qualifyEvidence?: (
+    evidence: ApplicationGraphEvidence,
+  ) => ApplicationGraphEvidence,
 ): ApplicationEdge => {
   const parsed = applicationEdgeInputSchema.parse(input);
+  freezeJsonSnapshot(parsed.properties);
   const semantic = {
     ...parsed,
-    evidence: normalizeEvidence(parsed.evidence),
+    evidence: normalizeEvidence(
+      qualifyEvidence?.(parsed.evidence) ?? parsed.evidence,
+    ),
     identifier_strategy: EDGE_IDENTIFIER_STRATEGY,
   };
   return applicationEdgeSchema.parse({
@@ -429,27 +537,33 @@ export const createJavaScriptApplicationEdge = (
 export const createJavaScriptApplicationGraph = (
   input: unknown,
 ): JavaScriptApplicationGraph => {
-  const parsed = javascriptApplicationGraphInputSchema.parse(input);
-  const semantic: JavaScriptApplicationGraphInput = {
-    ...parsed,
-    root_node_ids: uniqueSorted(parsed.root_node_ids),
-    nodes: [...parsed.nodes].sort((left, right) =>
-      compareCodePoints(left.node_id, right.node_id),
-    ),
-    edges: [...parsed.edges].sort((left, right) =>
-      compareCodePoints(left.edge_id, right.edge_id),
-    ),
-    coverage: {
-      ...parsed.coverage,
-      limits: normalizeLimits(parsed.coverage.limits),
-    },
-    limitations: uniqueSorted(parsed.limitations),
+  const semantic = normalizeGraphInput(
+    javascriptApplicationGraphInputSchema.parse(input),
+  );
+  const content = javascriptApplicationGraphContentSchema.parse(semantic);
+  return {
+    ...content,
+    graph_id: `jag_${digestCanonicalValue(content, "JavaScript Application Graph")}`,
   };
-  return javascriptApplicationGraphSchema.parse({
-    ...semantic,
-    graph_id: `jag_${canonicalDigest(semantic, "JavaScript Application Graph")}`,
-  });
 };
+
+const normalizeGraphInput = (
+  parsed: JavaScriptApplicationGraphInput,
+): JavaScriptApplicationGraphInput => ({
+  ...parsed,
+  root_node_ids: uniqueSorted(parsed.root_node_ids),
+  nodes: [...parsed.nodes].sort((left, right) =>
+    compareUnicodeCodePoints(left.node_id, right.node_id),
+  ),
+  edges: [...parsed.edges].sort((left, right) =>
+    compareUnicodeCodePoints(left.edge_id, right.edge_id),
+  ),
+  coverage: {
+    ...parsed.coverage,
+    limits: uniqueSortedBy(parsed.coverage.limits, limitKey),
+  },
+  limitations: uniqueSorted(parsed.limitations),
+});
 
 const validatedImmutableApplicationGraphs = new WeakSet<object>();
 
@@ -458,6 +572,65 @@ export const createImmutableJavaScriptApplicationGraphSteps = (
   input: unknown,
 ): Generator<void, JavaScriptApplicationGraph> =>
   sealValidatedApplicationGraphSteps(createJavaScriptApplicationGraph(input));
+
+const applicationGraphShape = javascriptApplicationGraphInputSchema.shape;
+const applicationGraphContainerSchema =
+  javascriptApplicationGraphInputSchema.extend({
+    nodes: arrayContainerSchema(applicationGraphShape.nodes),
+    edges: arrayContainerSchema(applicationGraphShape.edges),
+  });
+
+/**
+ * Seal a graph whose input the caller transfers: the caller neither retains nor
+ * mutates any part of it afterwards. Only the graph's own fields are validated
+ * synchronously; nodes and edges are validated, checked, hashed and frozen in
+ * steps, because doing so at once held the event loop for large applications.
+ */
+export const sealTransferredJavaScriptApplicationGraphSteps = (
+  input: unknown,
+): Generator<void, JavaScriptApplicationGraph> =>
+  parseAndSealApplicationGraphSteps(
+    applicationGraphContainerSchema.parse(input),
+  );
+
+function* parseAndSealApplicationGraphSteps(
+  container: z.output<typeof applicationGraphContainerSchema>,
+): Generator<void, JavaScriptApplicationGraph> {
+  const issues: z.core.$ZodIssue[] = [];
+  const parsed: JavaScriptApplicationGraphInput = {
+    ...container,
+    nodes: yield* parseElementSteps(
+      applicationGraphShape.nodes.element,
+      container.nodes,
+      ["nodes"],
+      issues,
+    ),
+    edges: yield* parseElementSteps(
+      applicationGraphShape.edges.element,
+      container.edges,
+      ["edges"],
+      issues,
+    ),
+  };
+  if (issues.length > 0) throw new z.ZodError(issues);
+  const content = normalizeGraphInput(parsed);
+  let invalid = false;
+  yield* checkGraphContentSteps(content, {
+    addIssue: () => {
+      invalid = true;
+    },
+  });
+  // An invalid owned graph is a construction defect; report it with the exact
+  // issues the content schema produces.
+  if (invalid) {
+    javascriptApplicationGraphContentSchema.parse(content);
+    throw new TypeError("Application graph checks disagree with its schema");
+  }
+  return yield* sealValidatedApplicationGraphSteps({
+    ...content,
+    graph_id: `jag_${yield* canonicalJsonDigestSteps(content)}`,
+  });
+}
 
 function* sealValidatedApplicationGraphSteps(
   graph: JavaScriptApplicationGraph,
@@ -484,7 +657,7 @@ export const parseJavaScriptApplicationGraph = (
 export const computeJavaScriptApplicationGraphSha256 = (
   input: unknown,
 ): string =>
-  canonicalDigest(
+  digestCanonicalValue(
     parseJavaScriptApplicationGraph(input),
     "JavaScript Application Graph",
   );
@@ -495,5 +668,3 @@ export const serializeJavaScriptApplicationGraph = (input: unknown): string =>
     parseJavaScriptApplicationGraph(input),
     "JavaScript Application Graph",
   );
-
-export type { ApplicationEdge, ApplicationGraphEvidence, ApplicationNode };

@@ -1,29 +1,27 @@
-import { canonicalDigest } from "../../domain/comparisonSemantics.js";
-import type { ProviderIdentity } from "../AnalysisProvider.js";
+import { unknownTarget } from "../../domain/targetIdentity.js";
+import { digestCanonicalValue } from "../../domain/canonicalDigest.js";
+import type { ProviderIdentity } from "../../ports/AnalysisProvider.js";
 import type { Evidence, EvidenceObservation } from "../../domain/evidence.js";
 import { createEvidence } from "../../domain/evidence.js";
 import type {
   ElectronActiveObservationInput,
   ElectronActiveObservationResult,
 } from "../../domain/javascript/electronActiveObservation.js";
-import { jsonValueSchema } from "../../domain/jsonValue.js";
+import { jsonObjectSchema } from "../../domain/jsonValue.js";
+import type { CanonicalElectronActiveObservationInput } from "../../ports/javascript/ElectronActiveObservationPort.js";
 
-type CanonicalElectronActiveObservationInput =
-  ElectronActiveObservationInput & {
-    readonly application_root: string;
-  };
-
-/** Create Evidence without retaining arbitrary runtime argument values. */
+/** Commit the selected Electron experiment and its observed result. */
 export const createElectronActiveEvidence = (
-  input: CanonicalElectronActiveObservationInput,
+  input: ElectronActiveObservationInput,
   result: ElectronActiveObservationResult,
   provider: ProviderIdentity,
+  resolvedInput: CanonicalElectronActiveObservationInput,
 ): Evidence =>
-  createEvidence(undefined, provider, {
+  createEvidence(unknownTarget("not-observed"), provider, {
     predicateType: "rea.electron-active-scenario",
     operation: "capture_electron_scenario",
-    parameters: parameters(input),
-    result: jsonValueSchema.parse(result),
+    parameters: parameters(input, resolvedInput),
+    result,
     confidence: "observed",
     authority: "controlled-replay",
     environment: {
@@ -38,22 +36,18 @@ export const createElectronActiveEvidence = (
     ],
   });
 
-const scenarioProjection = (
-  input: CanonicalElectronActiveObservationInput,
-): EvidenceObservation["parameters"] => ({
-  executable_path: input.executable_path,
-  application_path: input.application_path,
-  application_root: input.application_root,
-  args: [...input.args],
-  actions: input.actions.map(({ step_id, kind }) => ({ step_id, kind })),
-});
-
 const parameters = (
-  input: CanonicalElectronActiveObservationInput,
-): EvidenceObservation["parameters"] => ({
-  ...scenarioProjection(input),
-  scenario_sha256: canonicalDigest(
-    scenarioProjection(input),
-    "Browser scenario",
-  ),
-});
+  input: ElectronActiveObservationInput,
+  resolvedInput: CanonicalElectronActiveObservationInput,
+): EvidenceObservation["parameters"] => {
+  const scenario = jsonObjectSchema.parse(input);
+  return {
+    ...scenario,
+    scenario_sha256: digestCanonicalValue(scenario, "Electron scenario"),
+    resolved_paths: {
+      executable_path: resolvedInput.executable_path,
+      application_path: resolvedInput.application_path,
+      application_root: resolvedInput.application_root,
+    },
+  };
+};

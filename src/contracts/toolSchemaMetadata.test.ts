@@ -1,85 +1,151 @@
-import { describe, expect, it } from "vitest";
+import { Ajv2020 } from "ajv/dist/2020.js";
+import { expect, it } from "vitest";
+import { z } from "zod";
 
-import { inlineLocalJsonSchemaReferences } from "../../tests/fixtures/localJsonSchemaReferences.js";
-import { TOOL_CONTRACTS, toolContract } from "./toolContracts.js";
 import {
+  analysisSettingDefinition,
+  analysisSettingIds,
+} from "../domain/analysisSettingDefinitions.js";
+import { ADVERTISED_INPUT_SCHEMA_MAX_BYTES } from "./advertisedDialect.js";
+import { ANALYSIS_SETTINGS_TOOL_CONTRACTS } from "./analysisSettingsContracts.js";
+import { compactAdvertisedInputSchema } from "./compactInputSchema.js";
+import { ELECTRON_TOOL_CONTRACTS } from "./javascript/electronToolContracts.js";
+import {
+  advertisedInputJsonSchema,
+  hasGuaranteedObjectOutputRoot,
+  omitAdvertisedOutputJsonSchema,
   toolInputSchemaWithMetadata,
   toolOutputSchemaWithMetadata,
 } from "./toolSchemaMetadata.js";
+import { APPLICATION_TOOL_CONTRACTS } from "./applicationToolContracts.js";
 
-const target = "draft-2020-12";
+// Each MCP server registers every contract. The SDK reprojects registered
+// schemas on every tools/list, so a wrapper rebuilt per server would repeat
+// the whole catalog's JSON Schema conversion for each new server.
+it("shares one advertised wrapper and projection per contract across registrations", () => {
+  const contract = ELECTRON_TOOL_CONTRACTS.find(
+    ({ name }) => name === "analyze_javascript_application",
+  );
+  if (contract === undefined) throw new Error("Missing contract fixture");
+  const options = { target: "draft-2020-12" } as const;
 
-describe("advertised tool JSON Schema", () => {
-  it("keeps examples and output schemas aligned with canonical contracts", () => {
-    for (const contract of TOOL_CONTRACTS) {
-      const input = toolInputSchemaWithMetadata(contract)["~standard"];
-      const output = toolOutputSchemaWithMetadata(contract)["~standard"];
-      const advertisedInput = input.jsonSchema.input({ target });
-      const advertisedOutput = output.jsonSchema.output({ target });
+  const firstInput = toolInputSchemaWithMetadata(contract);
+  const secondInput = toolInputSchemaWithMetadata(contract);
+  expect(secondInput).toBe(firstInput);
+  expect(secondInput["~standard"].jsonSchema.input(options)).toBe(
+    firstInput["~standard"].jsonSchema.input(options),
+  );
 
-      expect(advertisedInput.examples, contract.name).toEqual(
-        contract.examples.map(({ input: example }) => example),
-      );
-      expect(
-        inlineLocalJsonSchemaReferences(advertisedOutput),
-        contract.name,
-      ).toEqual(
-        inlineLocalJsonSchemaReferences(
-          contract.outputSchema["~standard"].jsonSchema.output({ target }),
-        ),
-      );
-    }
+  const firstOutput = toolOutputSchemaWithMetadata(contract);
+  const secondOutput = toolOutputSchemaWithMetadata(contract);
+  expect(secondOutput).toBe(firstOutput);
+  expect(secondOutput["~standard"].jsonSchema.output(options)).toBe(
+    firstOutput["~standard"].jsonSchema.output(options),
+  );
+});
+
+it("declares an object root only on the advertised output of an object union", () => {
+  const contract = APPLICATION_TOOL_CONTRACTS.find(
+    ({ name }) => name === "guided_workflows",
+  );
+  if (contract === undefined) throw new Error("Missing guided_workflows");
+  const advertised = toolOutputSchemaWithMetadata(contract)[
+    "~standard"
+  ].jsonSchema.output({ target: "draft-2020-12" });
+  expect(advertised).toMatchObject({ type: "object" });
+  expect(advertised).toHaveProperty("oneOf");
+  // The canonical projection keeps only what parsing enforces.
+  expect(z.toJSONSchema(contract.outputSchema)).not.toHaveProperty("type");
+});
+
+it("identifies guaranteed object-root outputs and omits unused output projections safely", async () => {
+  const objectContract = ELECTRON_TOOL_CONTRACTS.find(
+    ({ name }) => name === "analyze_javascript_application",
+  );
+  const unionObjectContract = APPLICATION_TOOL_CONTRACTS.find(
+    ({ name }) => name === "guided_workflows",
+  );
+  const nonObjectUnionContract = APPLICATION_TOOL_CONTRACTS.find(
+    ({ name }) => name === "search_guidance",
+  );
+  if (
+    objectContract === undefined ||
+    unionObjectContract === undefined ||
+    nonObjectUnionContract === undefined
+  )
+    throw new Error("Missing expected contract fixtures");
+
+  expect(
+    hasGuaranteedObjectOutputRoot(toolOutputSchemaWithMetadata(objectContract)),
+  ).toBe(true);
+  expect(
+    hasGuaranteedObjectOutputRoot(
+      toolOutputSchemaWithMetadata(unionObjectContract),
+    ),
+  ).toBe(true);
+  expect(
+    hasGuaranteedObjectOutputRoot(
+      toolOutputSchemaWithMetadata(nonObjectUnionContract),
+    ),
+  ).toBe(false);
+
+  const schema = z.strictObject({ ok: z.literal(true) });
+  const originalOutput = schema["~standard"].jsonSchema.output;
+  let calls = 0;
+  Object.defineProperty(schema, "~standard", {
+    value: {
+      ...schema["~standard"],
+      jsonSchema: {
+        ...schema["~standard"].jsonSchema,
+        output: (options: unknown) => {
+          calls += 1;
+          return originalOutput(options as never);
+        },
+      },
+    },
   });
-
-  it("keeps other targets and library options distinct", () => {
-    const contract = toolContract("open_binary");
-    const input = toolInputSchemaWithMetadata(contract)["~standard"];
-    const latest = input.jsonSchema.input({ target });
-    const draft07 = input.jsonSchema.input({ target: "draft-07" });
-
-    expect(latest.$schema).toBe("https://json-schema.org/draft/2020-12/schema");
-    expect(draft07.$schema).toBe("http://json-schema.org/draft-07/schema#");
+  const omitted = omitAdvertisedOutputJsonSchema(schema);
+  expect(
+    omitted["~standard"].jsonSchema.output({ target: "draft-2020-12" }),
+  ).toEqual({ type: "object" });
+  expect(calls).toBe(0);
+  expect(omitted["~standard"].validate({ ok: true })).toEqual({
+    value: { ok: true },
   });
-
-  it("preserves complete output meaning across JSON Schema dialects", () => {
-    for (const dialect of ["draft-2020-12", "draft-07"] as const)
-      for (const contract of TOOL_CONTRACTS) {
-        const advertised = toolOutputSchemaWithMetadata(contract)[
-          "~standard"
-        ].jsonSchema.output({ target: dialect });
-        const canonical = contract.outputSchema["~standard"].jsonSchema.output({
-          target: dialect,
-        });
-        expect(
-          inlineLocalJsonSchemaReferences(advertised),
-          contract.name,
-        ).toEqual(inlineLocalJsonSchemaReferences(canonical));
-      }
+  expect(omitted["~standard"].validate({ ok: false })).toMatchObject({
+    issues: expect.any(Array),
   });
+});
 
-  it("retains memoization and explicit caller projection options", () => {
-    const contract = toolContract("analyze_javascript_application");
-    const output =
-      toolOutputSchemaWithMetadata(contract)["~standard"].jsonSchema;
-    const shared = output.output({ target });
-    expect(shared.$defs).toBeDefined();
-    expect(output.output({ target })).toBe(shared);
-    const options = { target, libraryOptions: { reused: "inline" } };
-    const inline = output.output(options);
-    expect(inline).toEqual(
-      contract.outputSchema["~standard"].jsonSchema.output(options),
-    );
-    expect(inline.$defs).toBeUndefined();
-    expect(output.output({ target })).toBe(shared);
-    const draft07 = output.output({ target: "draft-07" });
-    expect(draft07.$schema).toBe("http://json-schema.org/draft-07/schema#");
-    expect(inlineLocalJsonSchemaReferences(draft07)).toEqual(
-      inlineLocalJsonSchemaReferences(
-        contract.outputSchema["~standard"].jsonSchema.output({
-          target: "draft-07",
-        }),
-      ),
-    );
-    expect(output.output({ target: "draft-07" })).toBe(draft07);
-  });
+it("keeps update_analysis_settings compact advertised input inline under the depth cap", () => {
+  const contract = ANALYSIS_SETTINGS_TOOL_CONTRACTS.find(
+    ({ name }) => name === "update_analysis_settings",
+  );
+  if (contract === undefined)
+    throw new Error("Missing update_analysis_settings contract");
+  const canonical = advertisedInputJsonSchema(contract);
+  const compacted = compactAdvertisedInputSchema(
+    canonical,
+    ADVERTISED_INPUT_SCHEMA_MAX_BYTES,
+  );
+  expect(compacted.presentation).toBe("inline");
+  const validate = new Ajv2020({ strict: false }).compile(compacted.schema);
+  for (const setting of analysisSettingIds) {
+    const { minimum } = analysisSettingDefinition(setting);
+    expect(
+      validate({ changes: [{ setting, action: "set", value: minimum }] }),
+      `set ${setting}`,
+    ).toBe(true);
+    expect(
+      validate({ changes: [{ setting, action: "reset" }] }),
+      `reset ${setting}`,
+    ).toBe(true);
+    expect(
+      validate({ changes: [{ setting, action: "set", value: "invalid" }] }),
+      `set ${setting} with a string`,
+    ).toBe(false);
+  }
+  expect(
+    validate({ changes: [{ setting: "unknown.setting", action: "reset" }] }),
+  ).toBe(false);
 });

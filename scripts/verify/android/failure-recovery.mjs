@@ -1,21 +1,25 @@
-import assert from "node:assert/strict";
 import {
-  access,
-  mkdtemp,
-  mkdir,
-  rm,
-  symlink,
-  writeFile,
-} from "node:fs/promises";
-import { tmpdir } from "node:os";
+  requireMcpLifecycleResult,
+  requireMcpToolError,
+  sortVerifierNames,
+} from "../../lib/mcp-verifier-results.mjs";
+import assert from "node:assert/strict";
+import { access, mkdir, symlink, writeFile } from "node:fs/promises";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { TOOL_CONTRACTS } from "../../../dist/contracts/toolContracts.js";
+import { analysisErrorProjectionSchema } from "../../../dist/domain/analysisErrorProjectionSchema.js";
+import {
+  VerifierFixture,
+  withVerifierFixture,
+} from "../../lib/verifier-fixture.mjs";
+import { completeEvidenceClient } from "../../lib/complete-evidence.mjs";
 
 /** Real unusable Java runtimes and selectors must lead to applicable recovery. */
 export async function verifyAndroidFailureRecovery({
   java,
+  jvmArguments = [],
   entrypoint,
   environment,
   path,
@@ -23,8 +27,16 @@ export async function verifyAndroidFailureRecovery({
   execute,
   fixture,
 }) {
-  const root = await mkdtemp(join(tmpdir(), "rea-android-recovery-"));
-  try {
+  const rootFixture = await VerifierFixture.open({
+    prefix: "rea-android-recovery-",
+    // A plain directory, as before: tools create directories beneath it,
+    // which a private root blocks on Windows.
+    private: false,
+  });
+  const root = rootFixture.path;
+  const javaName = process.platform === "win32" ? "java.exe" : "java";
+  const jlinkName = process.platform === "win32" ? "jlink.exe" : "jlink";
+  await withVerifierFixture(rootFixture, async () => {
     const withoutJar = { ...environment };
     delete withoutJar.REA_JADX_MCP_JAR;
     await verifyAndroidReadiness({
@@ -36,10 +48,10 @@ export async function verifyAndroidFailureRecovery({
     });
     let jlink;
     for (const candidate of isAbsolute(java)
-      ? [join(dirname(java), "jlink")]
+      ? [join(dirname(java), jlinkName)]
       : (environment.PATH ?? "")
           .split(delimiter)
-          .map((directory) => join(directory, "jlink"))) {
+          .map((directory) => join(directory, jlinkName))) {
       try {
         await access(candidate);
         jlink = candidate;
@@ -53,10 +65,22 @@ export async function verifyAndroidFailureRecovery({
         "Android failure-recovery verification requires the full JDK's jlink via JAVA_HOME or PATH.",
       );
     const jre = join(root, "jre");
-    await execute(jlink, ["--add-modules", "java.base", "--output", jre], {
-      timeout: 60_000,
+    await execute(
+      jlink,
+      [
+        ...jvmArguments.map((argument) => `-J${argument}`),
+        "--add-modules",
+        "java.base",
+        "--output",
+        jre,
+      ],
+      {
+        timeout: 60_000,
+      },
+    );
+    await execute(join(jre, "bin", javaName), ["-version"], {
+      timeout: 10_000,
     });
-    await execute(join(jre, "bin/java"), ["-version"], { timeout: 10_000 });
     const empty = join(root, "empty-path");
     await mkdir(empty);
     if (process.platform === "linux") {
@@ -74,6 +98,8 @@ export async function verifyAndroidFailureRecovery({
     }
     const withoutJavaHome = { ...environment };
     delete withoutJavaHome.JAVA_HOME;
+    for (const key of Object.keys(withoutJavaHome))
+      if (key.toLowerCase() === "path") delete withoutJavaHome[key];
     const invalidJar = join(root, "invalid.jar");
     await writeFile(invalidJar, "not a Java archive");
     const environments = [
@@ -81,17 +107,37 @@ export async function verifyAndroidFailureRecovery({
         label: "JRE without compiler",
         env: { ...environment, JAVA_HOME: jre },
         observation: "jdk.compiler",
+        diagnostics: {
+          failure_kind: "java_runtime",
+          failure_code: "runtime_missing",
+          jdk_compiler: false,
+        },
+        message: /full JDK/u,
+        remediation: /java --list-modules/u,
       },
       {
         label: "missing java",
         env: { ...withoutJavaHome, PATH: empty },
-        observation: "ENOENT",
+        observation: `Cannot find an executable ${javaName}`,
+        diagnostics: {
+          failure_kind: "java_runtime",
+          failure_code: "runtime_missing",
+          phase: "path-lookup",
+        },
+        message: /Cannot find an executable java/u,
+        remediation: /JAVA_HOME|PATH/u,
       },
       {
         label: "invalid engine archive with a working JDK",
         env: { ...environment, REA_JADX_MCP_JAR: invalidJar },
         observation: "Cannot inspect REA_JADX_MCP_JAR",
-        jarFailure: true,
+        diagnostics: {
+          failure_kind: "jar",
+          failure_code: "version_unresolved",
+        },
+        message: /REA_JADX_MCP_JAR/u,
+        remediation: /jadx-headless-mcp/u,
+        forbiddenGuidance: /Select a full JDK/u,
       },
     ];
     if (process.platform === "darwin") {
@@ -103,6 +149,14 @@ export async function verifyAndroidFailureRecovery({
           label: "macOS Java stub",
           env: { ...withoutJavaHome, PATH: "/usr/bin:/bin" },
           observation: "Unable to locate a Java Runtime",
+          diagnostics: {
+            failure_kind: "java_probe",
+            failure_code: "runtime_unavailable",
+          },
+          availabilityReason: "provider_unavailable",
+          availabilityRemediation: /selected Java launcher/u,
+          message: /selected Java runtime/u,
+          remediation: /selected launcher/u,
         });
       }
     }
@@ -111,7 +165,14 @@ export async function verifyAndroidFailureRecovery({
       try {
         await execute(
           process.execPath,
-          [entrypoint, "inspect-android-package", path, "--json"],
+          [
+            entrypoint,
+            "inspect-android-package",
+            "--detail",
+            "complete",
+            path,
+            "--json",
+          ],
           {
             cwd: repository,
             env: scenario.env,
@@ -122,33 +183,28 @@ export async function verifyAndroidFailureRecovery({
         assert.fail(`${scenario.label} unexpectedly succeeded`);
       } catch (cause) {
         assert.equal(cause.code, 1);
-        failure = JSON.parse(cause.stdout);
+        failure = analysisErrorProjectionSchema.parse(JSON.parse(cause.stdout));
       }
       assert.equal(failure.code, "capability_unavailable");
       assert.ok(
         JSON.stringify(failure).includes(scenario.observation),
         JSON.stringify(failure),
       );
-      assert.match(
-        failure.message,
-        scenario.jarFailure ? /REA_JADX_MCP_JAR/u : /full JDK/u,
-      );
-      assert.match(
-        failure.remediation.action,
-        scenario.jarFailure ? /jadx-headless-mcp/u : /java --list-modules/u,
-      );
-      if (scenario.jarFailure)
-        assert.doesNotMatch(failure.message, /Select a full JDK/u);
+      assert.ok(failure.details.diagnostics);
+      for (const [key, value] of Object.entries(scenario.diagnostics))
+        assert.deepEqual(failure.details.diagnostics[key], value);
+      assert.match(failure.message, scenario.message);
+      assert.match(failure.remediation.action, scenario.remediation);
+      if (scenario.forbiddenGuidance)
+        assert.doesNotMatch(failure.message, scenario.forbiddenGuidance);
       assert.doesNotMatch(JSON.stringify(failure), /rea doctor/u);
       await verifyAndroidReadiness({
         entrypoint,
         environment: scenario.env,
         repository,
         available: false,
-        remediation: new RegExp(
-          scenario.observation.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"),
-          "u",
-        ),
+        unavailableReason: scenario.availabilityReason ?? "provider_missing",
+        remediation: scenario.availabilityRemediation ?? scenario.remediation,
       });
       console.log(`PASS CLI applicable recovery: ${scenario.label}`);
     }
@@ -165,10 +221,12 @@ export async function verifyAndroidFailureRecovery({
       env: environment,
       stderr: "pipe",
     });
-    const client = new Client({
-      name: "rea-real-android-failures",
-      version: "1",
-    });
+    const client = completeEvidenceClient(
+      new Client({
+        name: "rea-real-android-failures",
+        version: "1",
+      }),
+    );
     try {
       await client.connect(transport);
       for (const name of [
@@ -190,13 +248,12 @@ export async function verifyAndroidFailureRecovery({
           { timeout: 150_000 },
         );
         assert.equal(response.isError, true);
-        assert.equal(response.structuredContent.error.code, "invalid_request");
-        assert.deepEqual(
-          response.structuredContent.error.details.issues[0].path,
-          ["class_name"],
-        );
+        assert.equal(requireMcpToolError(response).code, "invalid_request");
+        assert.deepEqual(requireMcpToolError(response).details.issues[0].path, [
+          "class_name",
+        ]);
         assert.match(
-          response.structuredContent.error.details.issues[0].message,
+          requireMcpToolError(response).details.issues[0].message,
           /search_android_classes/u,
         );
         assert.doesNotMatch(JSON.stringify(response), /rea doctor/u);
@@ -206,6 +263,7 @@ export async function verifyAndroidFailureRecovery({
         {
           name: "inspect_android_method",
           arguments: {
+            detail: "complete",
             path,
             class_name: fixture.class_name,
             method_name: "noSuchMethod",
@@ -213,18 +271,21 @@ export async function verifyAndroidFailureRecovery({
         },
         { timeout: 150_000 },
       );
-      assert.equal(method.structuredContent.error.code, "invalid_request");
-      assert.deepEqual(method.structuredContent.error.details.issues[0].path, [
+      assert.equal(requireMcpToolError(method).code, "invalid_request");
+      assert.deepEqual(requireMcpToolError(method).details.issues[0].path, [
         "method_name",
       ]);
       await client.ping();
       const control = await client.callTool(
-        { name: "inspect_android_package", arguments: { path } },
+        {
+          name: "inspect_android_package",
+          arguments: { detail: "complete", path },
+        },
         { timeout: 150_000 },
       );
       assert.notEqual(control.isError, true, JSON.stringify(control));
       assert.equal(
-        control.structuredContent.result.package_name,
+        control.structuredContent.normalized_result.package_name,
         fixture.package,
       );
       console.log("PASS MCP valid package after selector failures");
@@ -232,9 +293,7 @@ export async function verifyAndroidFailureRecovery({
       await client.close();
       await transport.close();
     }
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
+  });
 }
 
 const verifyAndroidReadiness = async ({
@@ -243,6 +302,7 @@ const verifyAndroidReadiness = async ({
   repository,
   available,
   remediation,
+  unavailableReason = "provider_missing",
 }) => {
   const transport = new StdioClientTransport({
     command: process.execPath,
@@ -251,26 +311,29 @@ const verifyAndroidReadiness = async ({
     env: environment,
     stderr: "pipe",
   });
-  const client = new Client({ name: "rea-android-readiness", version: "1" });
+  const client = completeEvidenceClient(
+    new Client({ name: "rea-android-readiness", version: "1" }),
+  );
   try {
     await client.connect(transport);
     const catalog = await client.listTools();
-    const catalogNames = catalog.tools.map(({ name }) => name).sort();
-    const status = await client.callTool({
+    const catalogNames = sortVerifierNames(
+      catalog.tools.map(({ name }) => name),
+    );
+    const statusReply = await client.callTool({
       name: "binary_session",
       arguments: {},
     });
-    assert.notEqual(status.isError, true, JSON.stringify(status));
-    const availability = status.structuredContent?.result?.tool_availability;
-    assert.ok(Array.isArray(availability));
+    const status = requireMcpLifecycleResult(statusReply, "binary_session");
+    const availability = status.tool_availability;
     assert.deepEqual(
-      availability.map(({ name }) => name).sort(),
-      TOOL_CONTRACTS.map(({ name }) => name).sort(),
+      sortVerifierNames(availability.map(({ name }) => name)),
+      sortVerifierNames(TOOL_CONTRACTS.map(({ name }) => name)),
       "Readiness must retain one availability record for the complete canonical catalog",
     );
     assert.deepEqual(
       catalogNames,
-      TOOL_CONTRACTS.map(({ name }) => name).sort(),
+      sortVerifierNames(TOOL_CONTRACTS.map(({ name }) => name)),
       "Readiness must not truncate the SDK tool catalog",
     );
     const byName = new Map(availability.map((item) => [item.name, item]));
@@ -288,7 +351,7 @@ const verifyAndroidReadiness = async ({
         assert.equal(item.reason, "available");
         assert.equal(item.remediation, null);
       } else {
-        assert.equal(item.reason, "provider_missing");
+        assert.equal(item.reason, unavailableReason);
         assert.match(item.remediation, remediation);
       }
     }

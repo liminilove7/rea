@@ -1,3 +1,5 @@
+import { unknownTarget } from "../../../src/domain/targetIdentity.js";
+import { canonicalOutputSchema } from "../../fixtures/canonicalOutputSchema.js";
 import { createHash } from "node:crypto";
 
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
@@ -9,20 +11,41 @@ import { z } from "zod";
 import { toolContract } from "../../../src/contracts/toolContracts.js";
 import { MANAGED_NATIVE_VERIFICATION_EXAMPLE } from "../../../src/contracts/managed/managedWorkflowExamples.js";
 import { EMPTY_PROCESS_CAPTURE_EXAMPLE } from "../../../src/domain/process/processCaptureExample.js";
-import {
-  managedNativeVerificationInputSchema,
-  managedNativeVerificationResultSchema,
-  verifyManagedNativeBoundaries,
-} from "../../../src/domain/managed/managedNativeVerification.js";
+import { managedNativeVerificationResultSchema } from "../../../src/domain/managed/managedNativeVerificationSchemas.js";
 import { nativeUiResultSchema } from "../../../src/domain/native/nativeUiObservation.js";
-import { processCaptureSchema } from "../../../src/domain/process/processCapture.js";
+import { nativeLoadImageSchema } from "../../../src/domain/native/nativeLoadImage.js";
+import { createEvidence } from "../../../src/domain/evidence.js";
+import type { JsonValue } from "../../../src/domain/jsonValue.js";
+import { mcpTest } from "../../support/mcp/mcpFixture.js";
 import { toolRegistrationOptions } from "../../../src/server/toolRegistrationOptions.js";
-import { inlineLocalJsonSchemaReferences } from "../../fixtures/localJsonSchemaReferences.js";
 
+import { verifyManagedNativeVerificationSource } from "../../../src/domain/managed/managedNativeVerification.js";
+import { readManagedNativeVerificationSource } from "../../../src/domain/managed/managedNativeVerificationSource.js";
+import { processCaptureSchema } from "../../../src/domain/process/processCapture.js";
+import { createMcpSchemaValidation } from "../../fixtures/mcpSchemaValidation.js";
 const record = (value: unknown): Record<string, unknown> => {
   if (typeof value !== "object" || value === null || Array.isArray(value))
     throw new Error("Expected a schema object");
   return value as Record<string, unknown>;
+};
+
+const schemaNode = (
+  root: Record<string, unknown>,
+  value: unknown,
+): Record<string, unknown> => {
+  const schema = record(value);
+  if (typeof schema.$ref !== "string") return schema;
+  if (!schema.$ref.startsWith("#/"))
+    throw new Error("Expected a local advertised schema reference");
+  const referenced = schema.$ref
+    .slice(2)
+    .split("/")
+    .reduce<unknown>(
+      (parent, key) =>
+        record(parent)[key.replaceAll("~1", "/").replaceAll("~0", "~")],
+      root,
+    );
+  return { ...record(referenced), ...schema };
 };
 
 it("advertises semantic output invariants and keeps producers aligned with Zod", async () => {
@@ -35,7 +58,10 @@ it("advertises semantic output invariants and keeps producers aligned with Zod",
     name: "output-schema-semantics",
     version: "1",
   });
-  const client = new Client({ name: "output-schema-semantics", version: "1" });
+  const client = new Client(
+    { name: "output-schema-semantics", version: "1" },
+    { jsonSchemaValidator: createMcpSchemaValidation() },
+  );
   const [clientTransport, serverTransport] =
     InMemoryTransport.createLinkedPair();
   for (const contract of contracts)
@@ -53,10 +79,9 @@ it("advertises semantic output invariants and keeps producers aligned with Zod",
     );
     const outputResultSchema = (name: (typeof contracts)[number]["name"]) => {
       const tool = advertised.get(name);
-      if (tool?.outputSchema === undefined)
-        throw new Error(`${name} output schema missing`);
-      const outputSchema = record(tool.outputSchema);
-      const result = record(record(outputSchema.properties).result);
+      if (tool === undefined) throw new Error(`${name} output schema missing`);
+      const outputSchema = record(canonicalOutputSchema(tool.name));
+      const result = record(record(outputSchema.properties).normalized_result);
       const standaloneResultSchema = z.record(z.string(), z.unknown()).parse({
         ...result,
         ...(typeof outputSchema.$schema === "string"
@@ -66,8 +91,11 @@ it("advertises semantic output invariants and keeps producers aligned with Zod",
           ? {}
           : { $defs: outputSchema.$defs }),
       });
+      const node = (value: unknown) =>
+        schemaNode(standaloneResultSchema, value);
       return {
-        result: record(inlineLocalJsonSchemaReferences(standaloneResultSchema)),
+        result: node(result),
+        node,
         validate: new Ajv2020({
           strict: false,
           validateFormats: false,
@@ -76,18 +104,18 @@ it("advertises semantic output invariants and keeps producers aligned with Zod",
     };
 
     const native = outputResultSchema("capture_native_ui_scenario");
-    const initial = record(record(native.result.properties).initial);
-    const screenshotUnion = record(record(initial.properties).screenshot);
+    const initial = native.node(record(native.result.properties).initial);
+    const screenshotUnion = native.node(record(initial.properties).screenshot);
     const screenshotVariants = screenshotUnion.anyOf;
     if (!Array.isArray(screenshotVariants))
       throw new Error("Expected nullable screenshot schema");
     const screenshotProperties = record(
-      record(screenshotVariants[0]).properties,
+      native.node(screenshotVariants[0]).properties,
     );
-    expect(record(screenshotProperties.base64).description).toContain(
+    expect(native.node(screenshotProperties.base64).description).toContain(
       "PNG signature",
     );
-    expect(record(screenshotProperties.sha256).description).toContain(
+    expect(native.node(screenshotProperties.sha256).description).toContain(
       "decoded PNG bytes",
     );
     const pngBytes = Buffer.from("not a PNG");
@@ -124,7 +152,7 @@ it("advertises semantic output invariants and keeps producers aligned with Zod",
     const process = outputResultSchema("capture_process_scenario");
     expect(process.result.description).toContain("canonical scenario");
     expect(process.result.description).toContain(
-      "older input without an event journal",
+      "The event journal is required",
     );
     const validCapture = processCaptureSchema.parse(
       EMPTY_PROCESS_CAPTURE_EXAMPLE,
@@ -148,10 +176,12 @@ it("advertises semantic output invariants and keeps producers aligned with Zod",
     expect(managed.result.description).toContain(
       "accepted plus unsupported equals total",
     );
-    const validVerification = verifyManagedNativeBoundaries(
-      managedNativeVerificationInputSchema.parse(
-        MANAGED_NATIVE_VERIFICATION_EXAMPLE,
-      ),
+    const verificationSource = readManagedNativeVerificationSource(
+      MANAGED_NATIVE_VERIFICATION_EXAMPLE,
+    );
+    if (!verificationSource.ok) throw verificationSource.error;
+    const validVerification = verifyManagedNativeVerificationSource(
+      verificationSource.value,
     );
     expect(managed.validate(validVerification)).toBe(true);
     const invalidVerification = structuredClone(validVerification);
@@ -165,3 +195,78 @@ it("advertises semantic output invariants and keeps producers aligned with Zod",
     await Promise.allSettled([client.close(), server.close()]);
   }
 });
+
+mcpTest(
+  "advertises and enforces the observed load-image coordinate grammar",
+  async ({ mcp }) => {
+    const contract = toolContract("inspect_native_load_image");
+    const server = new McpServer({
+      name: "load-image-coordinates",
+      version: "1",
+    });
+    const image = {
+      status: "unsupported",
+      reason: "No format-specific comparison was performed",
+      observations: {
+        executable_format: "ELF",
+        language_id: "AARCH64:LE:64:v8A",
+        compiler_spec_id: "default",
+        image_base: "ram%2Fbank:0x0000",
+        default_address_space: "ram",
+        source_files: [],
+        mappings: [],
+        relocations: [],
+        entry_points: ["0x10000000000000001"],
+        entry_context: [],
+      },
+      limitations: [],
+    };
+    const evidence = (result: JsonValue) =>
+      createEvidence(
+        unknownTarget("not-observed"),
+        { id: "ghidra", name: "Controlled bridge result", version: "12.1.4" },
+        { operation: contract.name, parameters: {}, result },
+      );
+    let reply = evidence(image);
+    server.registerTool(
+      contract.name,
+      toolRegistrationOptions(contract),
+      async () => ({
+        content: [],
+        structuredContent: reply,
+      }),
+    );
+    const client = await mcp.connect(server);
+    const advertised = (await client.listTools()).tools.find(
+      ({ name }) => name === contract.name,
+    );
+    if (advertised === undefined)
+      throw new Error("Load-image output schema missing");
+    const ajv = new Ajv2020({ strict: false, validateFormats: false });
+    const outputSchema = canonicalOutputSchema(advertised.name);
+    expect(ajv.validateSchema(outputSchema)).toBe(true);
+    const validate = ajv.compile(outputSchema);
+    expect(nativeLoadImageSchema.parse(image)).toEqual(image);
+    expect(validate(reply)).toBe(true);
+    const accepted = await client.callTool({
+      name: contract.name,
+      arguments: {},
+    });
+    expect(accepted.isError).not.toBe(true);
+    expect(accepted.structuredContent).toEqual(reply);
+
+    const malformed = {
+      ...image,
+      observations: { ...image.observations, image_base: "not-an-address" },
+    };
+    reply = evidence(malformed);
+    expect(nativeLoadImageSchema.safeParse(malformed).success).toBe(false);
+    expect(validate(reply)).toBe(false);
+    const rejected = await client.callTool({
+      name: contract.name,
+      arguments: {},
+    });
+    expect(rejected.isError).toBe(true);
+    expect(rejected.structuredContent).toBeUndefined();
+  },
+);

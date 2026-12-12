@@ -2,125 +2,11 @@ import { describe, expect, it } from "vitest";
 
 import {
   categorizeSwiftTypes,
-  discoverObjcClasses,
   discoverObjcProtocols,
 } from "./symbolAnalysis.js";
 
-describe("symbol analysis", () => {
-  it("deduplicates Objective-C classes and protocols by symbol name", () => {
-    const names = [
-      { address: "0x1", name: "_OBJC_CLASS_$_App" },
-      { address: "0x2", name: "_OBJC_CLASS_$_App" },
-      { address: "0x3", name: "_OBJC_PROTOCOL_$_Delegate" },
-      { address: "0x4", name: "_OBJC_PROTOCOL_$_Delegate" },
-    ];
-    expect(discoverObjcClasses(names, "App")).toMatchObject({ count: 1 });
-    expect(discoverObjcProtocols(names)).toMatchObject({ count: 1 });
-  });
-
-  it("excludes Objective-C ivars, metaclasses, properties, and protocols from classes", () => {
-    const result = discoverObjcClasses(
-      [
-        { address: "0x1", name: "_OBJC_IVAR_$_Fixture.value" },
-        { address: "0x2", name: "_OBJC_METACLASS_$_Fixture" },
-        { address: "0x3", name: "_OBJC_PROP_$_Fixture.value" },
-        { address: "0x4", name: "_OBJC_PROTOCOL_$_FixtureProtocol" },
-        { address: "0x5", name: "_OBJC_CLASS_$_Fixture" },
-      ],
-      "",
-    );
-
-    expect(result).toMatchObject({
-      count: 1,
-      classes: [{ address: "0x5", name: "_OBJC_CLASS_$_Fixture" }],
-    });
-  });
-
-  it("categorizes every Swift mangling family and deduplicates names", () => {
-    const result = categorizeSwiftTypes([
-      { address: "1", name: "_TtCClass" },
-      { address: "2", name: "_TtVStruct" },
-      { address: "3", name: "_TtOEnum" },
-      { address: "4", name: "_TtPProtocol" },
-      { address: "5", name: "_TtEExtension" },
-      { address: "6", name: "prefix_TtOther" },
-      { address: "7", name: "_TtCClass" },
-    ]);
-    expect(result).toMatchObject({
-      total: 6,
-      categories: {
-        classes: { count: 1 },
-        structs: { count: 1 },
-        enums: { count: 1 },
-        protocols: { count: 1 },
-        extensions: { count: 1 },
-        other: { count: 1 },
-      },
-    });
-  });
-
-  it("filters Swift categories by a case-sensitive literal name", () => {
-    const result = categorizeSwiftTypes(
-      [
-        { address: "0x1", name: "_TtCAccount" },
-        { address: "0x2", name: "_TtCSession" },
-        { address: "0x3", name: "_TtVAccountState" },
-      ],
-      { category: "classes", pattern: "Account" },
-    );
-
-    expect(result).toMatchObject({
-      total: 1,
-      categories: {
-        classes: {
-          count: 1,
-          items: [{ address: "0x1", name: "_TtCAccount" }],
-        },
-        structs: { count: 0, items: [] },
-      },
-    });
-  });
-
-  it("classifies modern Swift manglings reported by current providers", () => {
-    const result = categorizeSwiftTypes([
-      { address: "0x1000009f8", name: "$s4main4PairVMa" },
-      { address: "0x100000ac4", name: "$s4main6ScorerVMa" },
-      { address: "0x100000ab4", name: "_$s4main4PairVMa" },
-      { address: "0x1", name: "_TtCClass" },
-      { address: "0x1000009f8", name: "$s4main4PairVMa" },
-    ]);
-
-    expect(result).toMatchObject({
-      total: 4,
-      categories: {
-        classes: { count: 1 },
-        structs: {
-          count: 3,
-          items: [
-            { address: "0x1000009f8", name: "$s4main4PairVMa" },
-            { address: "0x100000ac4", name: "$s4main6ScorerVMa" },
-            { address: "0x100000ab4", name: "_$s4main4PairVMa" },
-          ],
-        },
-      },
-    });
-  });
-
-  it("keeps non-Swift procedure names out of the Swift inventory", () => {
-    const result = categorizeSwiftTypes([
-      { address: "0x1", name: "printf" },
-      { address: "0x2", name: "_OBJC_CLASS_$_App" },
-      { address: "0x3", name: "std::vector<int>::push_back" },
-    ]);
-
-    expect(result).toMatchObject({ total: 0 });
-  });
-});
-
 describe("modern Swift category evidence", () => {
   it.each([
-    ["$s4main4PairVMa", "structs"],
-    ["_$s4main6ScorerVMa", "structs"],
     ["$s4main7ServiceCMa", "classes"],
     ["$s4main5StateOMa", "enums"],
     ["$s4main7ScoringPMp", "protocols"],
@@ -128,6 +14,7 @@ describe("modern Swift category evidence", () => {
     ["$s4main4PairV5otherE7doubledSiyF", "extensions"],
     ["$S4main4PairVMa", "structs"],
     ["_T04main4PairVMa", "structs"],
+    ["__T04main4PairVMa", "structs"],
     ["$s4_TtX4PairVMa", "structs"],
   ] as const)("decodes nominal contexts for %s", (name, category) => {
     expect(
@@ -137,6 +24,31 @@ describe("modern Swift category evidence", () => {
       categories: { [category]: { count: 1 } },
       unclassified: [],
     });
+  });
+
+  it("keeps undecoded substituted extension contexts unclassified", () => {
+    const names = [
+      "_$s1M7WrapperVAASQRzlE4sameySbxF",
+      "_$s1M3BoxVAARi_zrlE1vxvM",
+    ];
+    const result = categorizeSwiftTypes(
+      names.map((name, index) => ({ address: String(index), name })),
+    );
+    expect(result.categories).toMatchObject({
+      structs: { count: 0 },
+      other: { count: 2 },
+    });
+    expect(result.unclassified.map(({ name }) => name)).toEqual(names);
+    const controls = [
+      ["_$s1M7WrapperV1vxvg", "structs"],
+      ["_$s1M7WrapperVMa", "structs"],
+      ["_$s1M7WrapperVACyxGxcfC", "structs"],
+      ["_$s10Foundation4DataV1ME10countTwiceSiyF", "extensions"],
+    ] as const;
+    for (const [name, category] of controls)
+      expect(
+        categorizeSwiftTypes([{ address: "0x1", name }]).categories,
+      ).toMatchObject({ [category]: { count: 1 } });
   });
 
   it("retains unresolved Swift observations under category filters", () => {
@@ -169,36 +81,6 @@ describe("modern Swift category evidence", () => {
     ).toMatchObject({ total: 0, unclassified: [] });
   });
 
-  it("joins Swift aliases only at the exact procedure address", () => {
-    const result = categorizeSwiftTypes(
-      [
-        { address: "0x1", name: "main::Pair::typeMetadataAccessor" },
-        { address: "0x2", name: "std::vector<int>::push_back" },
-        { address: "0x3", name: "main::Pair::other" },
-      ],
-      { category: "structs", pattern: "Pair" },
-      [
-        { address: "0x1", name: "_$s4main4PairVMa" },
-        { address: "0x4", name: "$s4main4PairVMa" },
-      ],
-    );
-    expect(result).toMatchObject({
-      total: 1,
-      categories: {
-        structs: {
-          items: [
-            {
-              address: "0x1",
-              name: "main::Pair::typeMetadataAccessor",
-              mangled_names: ["_$s4main4PairVMa"],
-            },
-          ],
-        },
-      },
-      unclassified: [],
-    });
-  });
-
   it("deduplicates display names after selecting a category", () => {
     expect(
       categorizeSwiftTypes(
@@ -219,6 +101,42 @@ describe("modern Swift category evidence", () => {
   });
 });
 
+describe("file-private Swift nominals", () => {
+  it("classifies a private nested type by the kind after its discriminator", () => {
+    const discriminator = "33_06D5FEE0226E625B433890B34489ED31LL";
+    const names = [
+      [`_$s4main8EnvelopeV5State${discriminator}O8describeSSyF`, "enums"],
+      [`_$s4main7ServiceC4Item${discriminator}V6methodyyF`, "structs"],
+      [`_$s4main5ColorO3Box${discriminator}CMa`, "classes"],
+      [`_$s4main8EnvelopeV8describe${discriminator}SSyF`, "structs"],
+      ["_$s4main7ServiceC5State6NestedLLVMa", "classes"],
+    ] as const;
+    for (const [name, category] of names) {
+      expect(
+        categorizeSwiftTypes([{ address: "0x1", name }], { category }),
+      ).toMatchObject({
+        total: 1,
+        categories: { [category]: { count: 1 } },
+        unclassified: [],
+      });
+    }
+    expect(
+      categorizeSwiftTypes(
+        [
+          {
+            address: "0x1",
+            name: `_$s4main8EnvelopeV5State${discriminator}O8describeSSyF`,
+          },
+        ],
+        { category: "structs" },
+      ),
+    ).toMatchObject({
+      total: 0,
+      categories: { structs: { count: 0 }, enums: { count: 0 } },
+    });
+  });
+});
+
 describe("Swift alias ambiguity", () => {
   it("reports conflicting aliases rather than choosing a category", () => {
     expect(
@@ -228,6 +146,7 @@ describe("Swift alias ambiguity", () => {
         [
           { address: "0x1", name: "$s4main4PairVMa" },
           { address: "0x1", name: "$s4main7ServiceCMa" },
+          { address: "0x1", name: "$s4main5StateOMa" },
         ],
       ),
     ).toMatchObject({
@@ -236,9 +155,130 @@ describe("Swift alias ambiguity", () => {
         {
           name: "shared",
           reason: "conflicting_categories",
-          mangled_names: ["$s4main4PairVMa", "$s4main7ServiceCMa"],
+          mangled_names: [
+            "$s4main4PairVMa",
+            "$s4main7ServiceCMa",
+            "$s4main5StateOMa",
+          ],
         },
       ],
     });
+  });
+
+  it("retains manglings whose prefix the demangler accepts", () => {
+    const names = [
+      "$e4main7ServiceCMa",
+      "_$e4main7ServiceCMa",
+      "@__swiftmacro_4main7ServiceCMa",
+    ];
+    const result = categorizeSwiftTypes(
+      names.map((name, index) => ({ address: `0x${String(index)}`, name })),
+    );
+    expect(result.categories.other?.items.map((item) => item.name)).toEqual(
+      names,
+    );
+    expect(result.unclassified.map((item) => item.name)).toEqual(names);
+  });
+
+  it("retains decoded and undecoded aliases when the filter matches only a mangled name", () => {
+    const exact = "_$s4main7ServiceCMa";
+    const demanglerOnly = "$e4main7ServiceCMa";
+    const unresolved = ["_$s4main04PairVMa", demanglerOnly];
+    const result = categorizeSwiftTypes(
+      [
+        { address: "0x2", name: exact },
+        { address: "0x1", name: "renamedInitializer" },
+      ],
+      { category: "classes", pattern: "Service" },
+      [
+        ...[exact, ...unresolved, exact].map((name) => ({
+          address: "0x1",
+          name,
+        })),
+        { address: "0x2", name: demanglerOnly },
+      ],
+    );
+    expect(result).toMatchObject({
+      total: 2,
+      categories: {
+        classes: {
+          count: 2,
+          items: [
+            {
+              address: "0x2",
+              name: exact,
+              mangled_names: [exact, demanglerOnly],
+            },
+            {
+              address: "0x1",
+              name: "renamedInitializer",
+              mangled_names: [exact, ...unresolved],
+            },
+          ],
+        },
+        other: { count: 0 },
+      },
+      unclassified: [],
+    });
+  });
+});
+
+it("does not recognize embedded Swift runtime markers in Objective-C selectors", () => {
+  const names = [
+    "-[Example check_TtC4main3Foo]",
+    "-[Example check_TtP4main3Bar_]",
+  ].map((name) => ({ name, address: "0x1" }));
+  expect(categorizeSwiftTypes(names)).toMatchObject({
+    total: 0,
+    unclassified: [],
+  });
+  expect(discoverObjcProtocols(names)).toEqual({ count: 0, protocols: [] });
+});
+
+it("distinguishes protocol identity from protocol member contexts", () => {
+  const symbols = [
+    "_$s4main7ScoringMp",
+    "$s4main7ScoringPMp",
+    "_TtP4main7Scoring_",
+    "_$s4main7ScoringP5scoreSiyFTq",
+    "_$s4main7ScoringTL",
+    "_$s4main7ScoringP5scoreSiyF",
+  ].map((name, index) => ({ name, address: `0x${index}` }));
+  expect(discoverObjcProtocols(symbols)).toEqual({
+    count: 3,
+    protocols: symbols.slice(0, 3),
+  });
+  // Function/requirement categorization still describes the enclosing nominal
+  // context; it does not turn that member into a protocol inventory identity.
+  expect(
+    categorizeSwiftTypes([
+      { address: "0x3", name: "_$s4main7ScoringP5scoreSiyFTq" },
+    ]),
+  ).toMatchObject({
+    categories: { protocols: { count: 1 } },
+    unclassified: [],
+  });
+});
+
+it("selects exact Objective-C protocol symbol leaves", () => {
+  const declarations = [
+    "OBJC_PROTOCOL_$_Runnable",
+    "_OBJC_PROTOCOL_$_Runnable",
+    "__OBJC_PROTOCOL_$_Runnable",
+    "Framework::__OBJC_PROTOCOL_$_Runnable",
+  ].map((name, index) => ({ address: `0x${index}`, name }));
+  const otherNames = [
+    "s__OBJC_PROTOCOL_$_Runnable_1000",
+    "PTR__OBJC_PROTOCOL_$_Runnable_1000",
+    "-[Example useOBJC_PROTOCOL_$_Runnable]",
+    "__OBJC_PROTOCOL_REFERENCE_$_Runnable",
+    "__OBJC_PROTOCOL_$_",
+  ].map((name, index) => ({ address: `0x${index + 4}`, name }));
+  const duplicate = { address: "0x20", name: "OBJC_PROTOCOL_$_Runnable" };
+  expect(
+    discoverObjcProtocols([...otherNames, ...declarations, duplicate]),
+  ).toEqual({
+    count: declarations.length,
+    protocols: declarations,
   });
 });

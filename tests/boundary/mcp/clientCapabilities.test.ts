@@ -8,9 +8,24 @@ import { describe, expect, it } from "vitest";
 
 import { createServer } from "../../../src/server/createServer.js";
 import {
+  TOOL_CONTRACTS,
+  toolContract,
+} from "../../../src/contracts/toolContracts.js";
+import { expandToolAvailability } from "../../../src/contracts/toolOutputSchemaPrimitives.js";
+import {
   createCacheProvider,
   createTestBinarySession,
 } from "../../fixtures/binarySession.js";
+import { createMcpSchemaValidation } from "../../fixtures/mcpSchemaValidation.js";
+
+const assertCompleteToolAvailability = (structuredContent: unknown): void => {
+  const status =
+    toolContract("binary_session").outputSchema.parse(structuredContent);
+  const availability = expandToolAvailability(status.result.tool_availability);
+  expect(availability.map(({ name }) => name).sort()).toEqual(
+    TOOL_CONTRACTS.map(({ name }) => name).sort(),
+  );
+};
 
 describe("per-request client capability reporting", () => {
   it.each([
@@ -23,8 +38,11 @@ describe("per-request client capability reporting", () => {
     "reports the negotiated capability %j",
     async (capabilities, form, url) => {
       const session = createTestBinarySession(createCacheProvider([]));
-      const server = createServer(session, session);
-      const client = new Client({ name: "capabilities-test", version: "1" });
+      const server = createServer({ kind: "session", session });
+      const client = new Client(
+        { name: "capabilities-test", version: "1" },
+        { jsonSchemaValidator: createMcpSchemaValidation() },
+      );
       const [clientTransport, serverTransport] =
         InMemoryTransport.createLinkedPair();
       try {
@@ -39,6 +57,7 @@ describe("per-request client capability reporting", () => {
             [CLIENT_CAPABILITIES_META_KEY]: capabilities,
           },
         });
+        assertCompleteToolAvailability(status.structuredContent);
         expect(status.structuredContent).toMatchObject({
           result: {
             client_features: { elicitation_form: form, elicitation_url: url },
@@ -61,23 +80,25 @@ describe("initialize-scoped client metadata", () => {
     meta?: Record<string, unknown>,
   ) => {
     const session = createTestBinarySession(createCacheProvider([]));
-    const server = createServer(session, session);
+    const server = createServer({ kind: "session", session });
     const client = new Client(
       { name: "initialize-test", version: "2" },
-      { capabilities },
+      { jsonSchemaValidator: createMcpSchemaValidation(), capabilities },
     );
     const [clientTransport, serverTransport] =
       InMemoryTransport.createLinkedPair();
     try {
       await server.connect(serverTransport);
       await client.connect(clientTransport);
-      return (
+      const result = (
         await client.callTool({
           name: "binary_session",
           arguments: {},
           ...(meta === undefined ? {} : { _meta: meta }),
         })
       ).structuredContent;
+      assertCompleteToolAvailability(result);
+      return result;
     } finally {
       await Promise.allSettled([
         client.close(),

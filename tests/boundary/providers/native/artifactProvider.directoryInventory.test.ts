@@ -1,3 +1,5 @@
+import { admittedTarget } from "../../../fixtures/binaryTargetAdmission.js";
+import { createOwnedArtifactClient } from "../../../support/artifactClientScope.js";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -5,9 +7,12 @@ import { describe, expect, it } from "vitest";
 
 import { createTestTempDirectory } from "../../../fixtures/temporaryDirectory.js";
 
-import { ArtifactProvider } from "../../../../src/artifacts/ArtifactProvider.js";
+import {
+  CPU,
+  machoImage,
+} from "../../../../src/artifacts/apple/MachoImage.fixture.js";
 import { artifactInventoryResultSchema } from "../../../../src/domain/artifactGraph.js";
-import type { BinaryTarget } from "../../../../src/domain/binaryTarget.js";
+import type { BinaryTarget } from "../../../../src/domain/binaryTargetTypes.js";
 
 describe("artifact directory inventory", () => {
   it("inventories app trees deterministically without following symlinks", async () => {
@@ -18,7 +23,11 @@ describe("artifact directory inventory", () => {
     await mkdir(join(app, "Contents", "Frameworks", "Fixture.framework"), {
       recursive: true,
     });
-    const machO = Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0, 0, 1]);
+    const machO = machoImage({ cpu: CPU.arm64 });
+    await writeFile(
+      join(app, "Contents/Info.plist"),
+      '<plist version="1.0"><dict><key>CFBundleExecutable</key><string>Fixture</string></dict></plist>',
+    );
     await writeFile(join(app, "Contents", "MacOS", "Fixture"), machO, {
       mode: 0o755,
     });
@@ -28,10 +37,10 @@ describe("artifact directory inventory", () => {
     );
     await writeFile(join(app, "Contents", "Resources", "main.js"), "main();\n");
     await writeFile(join(app, "Contents", "Resources", "main.js.MAP"), "{}\n");
-    await symlink("/etc/passwd", join(app, "Contents", "Resources", "outside"));
-    const client = new ArtifactProvider().createClient(
-      target(app, "directory"),
-    );
+    const outside = join(root, "outside.exe");
+    await writeFile(outside, "unselected fixture", { mode: 0o755 });
+    await symlink(outside, join(app, "Contents", "Resources", "outside.exe"));
+    const client = createOwnedArtifactClient(await target(app));
     const input = {};
     const first = await client.execute("inventory_artifact", input);
     const second = await client.execute("inventory_artifact", input);
@@ -41,7 +50,7 @@ describe("artifact directory inventory", () => {
     const left = artifactInventoryResultSchema.parse(first.value.result);
     const right = artifactInventoryResultSchema.parse(second.value.result);
     expect(left.manifest).toEqual(right.manifest);
-    expect(left.nodes.map(({ kind }) => kind)).toEqual(
+    expect(left.occurrences.map(({ artifact_kind }) => artifact_kind)).toEqual(
       expect.arrayContaining([
         "executable",
         "framework",
@@ -51,9 +60,13 @@ describe("artifact directory inventory", () => {
     );
     expect(
       left.occurrences.find(({ logical_path: path }) =>
-        path.endsWith("outside"),
+        path.endsWith("outside.exe"),
       ),
-    ).toMatchObject({ artifact_id: null, entry_kind: "symlink" });
+    ).toMatchObject({
+      artifact_id: null,
+      entry_kind: "symlink",
+      executable: false,
+    });
     const script = left.occurrences.find(({ logical_path: path }) =>
       path.endsWith("main.js"),
     );
@@ -65,20 +78,15 @@ describe("artifact directory inventory", () => {
         expect.objectContaining({
           relation: "maps-source",
           parent_artifact_id: script?.artifact_id,
-          child_artifact_id: sourceMap?.artifact_id,
+          occurrence_id: sourceMap?.occurrence_id,
         }),
       ]),
     );
   });
 });
 
-const target = (
-  path: string,
-  format: Extract<BinaryTarget, { kind: "archive" }>["format"] | "directory",
-): BinaryTarget => ({
-  path,
-  sourcePath: path,
-  sha256: "0".repeat(64),
-  kind: "archive",
-  format: format === "directory" ? "asar" : format,
-});
+const target = async (path: string): Promise<BinaryTarget> => {
+  const admitted = await admittedTarget(path);
+  expect(admitted.bundleInfoPlist).toBe(join(path, "Contents/Info.plist"));
+  return admitted;
+};

@@ -1,32 +1,22 @@
 import {
-  createEvidence,
   createImmutableEvidenceSteps,
   type Evidence,
   type EvidenceObservation,
 } from "../../domain/evidence.js";
-import type {
-  AnalyzeJavaScriptApplicationInput,
-  JavaScriptApplicationAnalysisResult,
-} from "../../domain/javascript/javascriptApplicationAnalysis.js";
-import { JAVASCRIPT_APPLICATION_PROVIDER } from "../InvestigationProviders.js";
 import {
-  freezeJsonSnapshot,
-  freezeOwnedJsonSnapshotSteps,
-} from "../../domain/immutableJson.js";
+  admitSealedOwnedJavaScriptApplicationResultSteps,
+  type AnalyzeJavaScriptApplicationInput,
+  type JavaScriptApplicationAnalysisResult,
+} from "../../domain/javascript/javascriptApplicationAnalysis.js";
+import { JAVASCRIPT_APPLICATION_PROVIDER } from "../../domain/investigationProviders.js";
+import { freezeOwnedJsonSnapshotSteps } from "../../domain/immutableJson.js";
 import { rememberOwnedApplicationGraphEvidence } from "./JavaScriptApplicationEvidenceGraph.js";
 import { completeJavaScriptAnalysisSteps } from "./JavaScriptAnalysisControl.js";
-import { jsonValueValidationSteps } from "../../domain/jsonValue.js";
-import type { ProgressReporter } from "../ProgressReporter.js";
-
-/** Transfer an already validated, application-owned result into immutable analysis Evidence. */
-export const createOwnedJavaScriptApplicationEvidence = (
-  input: AnalyzeJavaScriptApplicationInput,
-  result: JavaScriptApplicationAnalysisResult,
-): Evidence =>
-  rememberOwnedApplicationGraphEvidence(
-    createJavaScriptApplicationEvidence(input, freezeJsonSnapshot(result)),
-    result,
-  );
+import {
+  jsonValueValidationSteps,
+  type JsonValue,
+} from "../../domain/jsonValue.js";
+import type { ProgressReporter } from "../../ports/ProgressReporter.js";
 
 /** Create owned analysis Evidence while allowing request cancellation during sealing and hashing. */
 export const createOwnedJavaScriptApplicationEvidenceCooperatively = async (
@@ -67,7 +57,11 @@ export const createOwnedJavaScriptApplicationEvidenceCooperatively = async (
     ),
     signal,
   );
-  return rememberOwnedApplicationGraphEvidence(evidence, snapshot);
+  const owned = rememberOwnedApplicationGraphEvidence(evidence, snapshot);
+  await completeJavaScriptAnalysisSteps(
+    admitSealedOwnedJavaScriptApplicationResultSteps(snapshot),
+  );
+  return owned;
 };
 
 const reportEvidencePhase = (
@@ -77,17 +71,6 @@ const reportEvidencePhase = (
 ): Promise<void> =>
   progress?.report({ phase, completed: 0, total: 1, message }) ??
   Promise.resolve();
-
-/** Create Evidence for one deterministic local JavaScript application graph. */
-export const createJavaScriptApplicationEvidence = (
-  input: AnalyzeJavaScriptApplicationInput,
-  result: JavaScriptApplicationAnalysisResult,
-): Evidence =>
-  createEvidence(
-    applicationSubject(result),
-    JAVASCRIPT_APPLICATION_PROVIDER,
-    applicationObservation(input, result),
-  );
 
 const applicationSubject = (result: JavaScriptApplicationAnalysisResult) => ({
   path: result.input_path,
@@ -111,8 +94,28 @@ const applicationObservation = (
   locations: [{ kind: "artifact-path", path: "artifact-root" }],
 });
 
+const recordedParameterKeys = [
+  "input_path",
+  "semantic_precision",
+  "semantic_analysis",
+  "format",
+  "integrity_policy",
+  "max_semantic_nodes",
+  "max_semantic_nodes_per_file",
+  "max_semantic_unknowns",
+  "max_semantic_unknowns_per_file",
+  "source_paths",
+  "max_heap_mb",
+  "analysis_timeout_ms",
+] as const satisfies readonly (keyof AnalyzeJavaScriptApplicationInput)[];
+
 const parameters = (
   input: AnalyzeJavaScriptApplicationInput,
-): EvidenceObservation["parameters"] => ({
-  format: input.format,
-});
+): EvidenceObservation["parameters"] => {
+  const recorded: Record<string, JsonValue> = {};
+  for (const key of recordedParameterKeys) {
+    const value = input[key];
+    if (value !== undefined) recorded[key] = value;
+  }
+  return recorded;
+};

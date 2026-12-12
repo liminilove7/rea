@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
-import { requireMcpResult } from "./mcp-verifier-results.mjs";
+import { requireMcpEvidenceResult } from "./mcp-verifier-results.mjs";
 
 export const verifyHopperFunctionBasics = async (
   client,
   options,
   procedure,
 ) => {
-  const containment = requireMcpResult(
+  const containment = requireMcpEvidenceResult(
     await client.callTool(
       {
         name: "resolve_containing_procedure",
-        arguments: { address: procedure },
+        arguments: { detail: "complete", address: procedure },
       },
       options,
     ),
@@ -25,14 +25,11 @@ export const verifyHopperFunctionBasics = async (
     );
   }
 
-  const references = requireMcpResult(
+  const references = requireMcpEvidenceResult(
     await client.callTool(
       {
         name: "procedure_references",
-        arguments: {
-          procedure,
-          direction: "outgoing",
-        },
+        arguments: { detail: "complete", procedure, direction: "outgoing" },
       },
       options,
     ),
@@ -42,7 +39,7 @@ export const verifyHopperFunctionBasics = async (
     throw new Error("procedure_references returned an invalid result");
   }
 
-  const instructions = requireMcpResult(
+  const instructions = requireMcpEvidenceResult(
     await client.callTool(
       {
         name: "read_function_instructions",
@@ -80,6 +77,7 @@ export async function verifyHopperTerminalInstructions(call) {
   let terminalCalls = 0;
   for (const { address } of selected) {
     const references = await call("procedure_references", {
+      detail: "complete",
       procedure: address,
       direction: "outgoing",
     });
@@ -90,7 +88,10 @@ export async function verifyHopperTerminalInstructions(call) {
       throw new Error(
         `Native fixture procedure ${address} omitted its terminal call`,
       );
-    const dossier = await call("analyze_function", { procedure: address });
+    const dossier = await call("analyze_function", {
+      procedure: address,
+      detail: "complete",
+    });
     const instructions = await call("read_function_instructions", {
       procedure: address,
     });
@@ -160,6 +161,7 @@ async function verifyHopperTerminalComment(call, address, terminal) {
     });
     const annotated = await call("analyze_function", {
       procedure: address,
+      detail: "complete",
     });
     if (
       !annotated.comments.some(

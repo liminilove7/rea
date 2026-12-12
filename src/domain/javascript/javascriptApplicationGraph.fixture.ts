@@ -2,10 +2,11 @@ import {
   createJavaScriptApplicationEdge,
   createJavaScriptApplicationGraph,
   createJavaScriptApplicationNode,
-  type ApplicationGraphEvidence,
-  type ApplicationNode,
   type JavaScriptApplicationGraph,
 } from "./javascriptApplicationGraph.js";
+import type { ApplicationNode } from "./javascriptApplicationGraphSchemas.js";
+import type { ApplicationGraphEvidence } from "./javascriptApplicationEvidenceSchemas.js";
+import { resolveJavaScriptSourceMapReference } from "./javascriptSourceMapPaths.js";
 
 export const APPLICATION_GRAPH_DIGESTS = {
   package: "1".repeat(64),
@@ -22,6 +23,20 @@ export const completeCoverage = {
   limits: [],
 } satisfies ApplicationGraphEvidence["coverage"];
 
+export const sourceMapReference = (
+  sourceName: string,
+  sourceRoot: string | null,
+  mapPath: string,
+) => {
+  const reference = resolveJavaScriptSourceMapReference(
+    sourceName,
+    sourceRoot,
+    mapPath,
+  );
+  if (reference == null) throw new TypeError("Expected a source-map reference");
+  return reference;
+};
+
 const extractor = (operation: string) => ({
   name: "rea-test-fixture",
   version: "1.0.0",
@@ -35,6 +50,7 @@ export const artifactEvidence = (
   authority:
     | "artifact-bytes"
     | "ast-static-analysis"
+    | "managed-static-analysis"
     | "native-analysis-provider" = "artifact-bytes",
 ): ApplicationGraphEvidence => ({
   authority,
@@ -95,7 +111,7 @@ export const runtimeEvidence = (
   extractor: extractor("observe-passive-cdp"),
   coverage: completeCoverage,
   limitations: ["Only passive CDP metadata was observed."],
-  evidence_ids: [],
+  evidence_ids: [`ev_${"c".repeat(64)}`],
 });
 
 type FixtureNode = ReturnType<typeof createJavaScriptApplicationNode>;
@@ -109,7 +125,7 @@ type FixtureNodeArguments = [
   evidence: ApplicationGraphEvidence,
 ];
 
-const fixtureNode = (
+export const fixtureNode = (
   ...[kind, identity, label, properties, evidence]: FixtureNodeArguments
 ): FixtureNode =>
   createJavaScriptApplicationNode({
@@ -117,6 +133,58 @@ const fixtureNode = (
     identity,
     observations: [{ label, properties, evidence }],
   });
+
+export const canonicalModuleNode = (
+  artifactSha: string,
+  path: string,
+  properties: NodeProperties,
+  label = path,
+): FixtureNode =>
+  fixtureNode(
+    "javascript-module",
+    {
+      strategy: "canonical-path",
+      stability: "artifact-version",
+      artifact_sha256: artifactSha,
+      path,
+    },
+    label,
+    properties,
+    artifactEvidence(artifactSha, path),
+  );
+
+/** Build a complete graph whose root is the first authored module. */
+export const canonicalModuleGraphFixture = <Name extends string>(
+  artifactSha: string,
+  names: readonly [Name, ...Name[]],
+  edges: readonly (readonly [Name, Name, "imports" | "contains"])[],
+  propertiesFor: (name: Name, index: number) => NodeProperties,
+): JavaScriptApplicationGraph => {
+  const nodes = names.map((name, index) =>
+    canonicalModuleNode(artifactSha, `${name}.js`, propertiesFor(name, index)),
+  );
+  const idOf = (name: Name): string => {
+    const node = nodes[names.indexOf(name)];
+    if (node === undefined) throw new Error(`Missing fixture module ${name}`);
+    return node.node_id;
+  };
+  return createJavaScriptApplicationGraph({
+    schema: "JavaScriptApplicationGraph",
+    root_node_ids: [idOf(names[0])],
+    nodes,
+    edges: edges.map(([source, target, relation]) =>
+      createJavaScriptApplicationEdge({
+        source_node_id: idOf(source),
+        target_node_id: idOf(target),
+        relation,
+        properties: {},
+        evidence: artifactEvidence(artifactSha, `${source}.js`),
+      }),
+    ),
+    coverage: completeCoverage,
+    limitations: [],
+  });
+};
 
 const buildArtifactNodes = (): FixtureNode[] => [
   fixtureNode(
@@ -239,7 +307,11 @@ const buildNativeRuntimeNodes = (): FixtureNode[] => [
       key: "openProject",
     },
     "openProject",
-    { calling_convention: "napi" },
+    {
+      calling_convention: "napi",
+      specifier: "native/synthetic.node",
+      members: ["openProject"],
+    },
     artifactEvidence(
       APPLICATION_GRAPH_DIGESTS.nativeAddon,
       "native/synthetic.node",
@@ -251,6 +323,7 @@ const buildNativeRuntimeNodes = (): FixtureNode[] => [
     {
       strategy: "runtime-instance",
       stability: "capture-only",
+      capture_evidence_id: `ev_${"c".repeat(64)}`,
       capture_sha256: APPLICATION_GRAPH_DIGESTS.capture,
       runtime_key: "script-preload",
     },
@@ -484,3 +557,21 @@ export const contentNode = (
     },
     observations: [{ label: "module", properties, evidence }],
   });
+
+export const graphComparisonInput = (
+  left: JavaScriptApplicationGraph,
+  right: JavaScriptApplicationGraph,
+) => ({
+  left: {
+    evidenceId: "ev_" + "1".repeat(64),
+    rootArtifactSha256: "a".repeat(64),
+    graph: left,
+  },
+  right: {
+    evidenceId: "ev_" + "2".repeat(64),
+    rootArtifactSha256: "b".repeat(64),
+    graph: right,
+  },
+  leftNativeEvidence: [],
+  rightNativeEvidence: [],
+});

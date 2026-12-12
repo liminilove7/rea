@@ -1,31 +1,36 @@
 import { execFile } from "node:child_process";
-import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { expect, it } from "vitest";
 
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
+import { copyScriptsWithImports } from "../../support/scriptImportClosure.js";
 
 const exec = promisify(execFile);
 const repositoryRoot = fileURLToPath(new URL("../../..", import.meta.url));
 const authored =
-  '---\nname: reverse-engineer-anything\nmetadata:\n  version: "33"\n---\n\n# Instructions\n\nInspect the caller-selected artifact.\n';
+  '---\nname: reverse-engineer-anything\ndescription: Inspect programs.\nmetadata:\n  version: "33"\n---\n\n# Instructions\n\nInspect the caller-selected artifact.\n';
 
 async function fixture(eol = "\n") {
   const root = await createTestTempDirectory("rea-generated-skill-");
-  for (const path of [
-    "scripts/generate-skill-metadata.mjs",
-    "scripts/lib/generated-file.mjs",
-  ]) {
-    await mkdir(dirname(join(root, path)), { recursive: true });
-    await copyFile(join(repositoryRoot, path), join(root, path));
-  }
-  const sourceRoot = join(root, "skill-src/reverse-engineer-anything");
+  await copyScriptsWithImports(["scripts/generate-skill-metadata.mjs"], root);
+  await mkdir(join(root, "node_modules"));
+  await cp(
+    join(repositoryRoot, "node_modules/yaml"),
+    join(root, "node_modules/yaml"),
+    { recursive: true },
+  );
+  const sourceRoot = join(root, ".agents/skills/reverse-engineer-anything");
   const outputRoot = join(root, "skills/reverse-engineer-anything");
   await mkdir(join(sourceRoot, "references"), { recursive: true });
-  await mkdir(join(root, "dist"));
+  await mkdir(join(root, "dist/contracts/catalog"), { recursive: true });
   await writeFile(join(root, "package.json"), '{"type":"module"}\n');
+  await writeFile(
+    join(root, "dist/identity.js"),
+    'export const PRODUCT_IDENTITY = { packageSpecifier: "rea-agents@latest", registrationPackageSpecifier: "rea-agents@6.2.0" };\n',
+  );
   await writeFile(join(sourceRoot, "SKILL.md"), authored.replaceAll("\n", eol));
   await writeFile(
     join(sourceRoot, "references/guide.md"),
@@ -33,8 +38,8 @@ async function fixture(eol = "\n") {
   );
   const identity = async (count: number, digest: string) =>
     writeFile(
-      join(root, "dist/catalogIdentity.js"),
-      `export const CATALOG_IDENTITY = ${JSON.stringify({ counts: { mcp_tools: count }, digests: { combined_sha256: digest } })};\n`,
+      join(root, "dist/contracts/catalog/catalogIdentity.js"),
+      `export const DEFAULT_CATALOG_IDENTITY = ${JSON.stringify({ counts: { mcp_tools: count }, digests: { combined_sha256: digest } })};\n`,
     );
   await identity(139, "a".repeat(64));
   const generate = (...args: string[]) =>
@@ -77,7 +82,13 @@ it.each(["\n", "\r\n"])(
     expect(
       await readFile(join(f.sourceRoot, "references/guide.md"), "utf8"),
     ).toBe(`# Guide${eol}Preserve evidence.${eol}`);
-    await expect(f.generate("--check")).resolves.toMatchObject({ stderr: "" });
+    const checked = await f.generate("--check");
+    expect(
+      checked.stderr.replace(
+        /^\(node:\d+\) ExperimentalWarning: stripTypeScriptTypes is an experimental feature and might change at any time\r?\n\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)\r?\n$/u,
+        "",
+      ),
+    ).toBe("");
   },
 );
 
@@ -111,6 +122,22 @@ it("rejects missing, stale, and extra packaged references and removes deleted so
   await f.generate("--check");
 });
 
+it("pins authored `@latest` commands to the packaged version", async () => {
+  const f = await fixture();
+  await writeFile(
+    join(f.sourceRoot, "SKILL.md"),
+    authored.replace(
+      "Inspect the caller-selected artifact.",
+      "Run `npx -y rea-agents@latest doctor --json` first.",
+    ),
+  );
+  await f.generate();
+  const generated = await readFile(join(f.outputRoot, "SKILL.md"), "utf8");
+  expect(generated).toContain("npx -y rea-agents@6.2.0 doctor --json");
+  expect(generated).not.toContain("rea-agents@latest");
+  await f.generate("--check");
+});
+
 it("rejects catalog-dependent metadata in the authored source", async () => {
   const f = await fixture();
   await writeFile(
@@ -121,5 +148,32 @@ it("rejects catalog-dependent metadata in the authored source", async () => {
     stderr: expect.stringContaining(
       "Catalog metadata belongs in the generated skill",
     ),
+  });
+});
+
+it("generates metadata from quoted frontmatter while preserving body metadata examples", async () => {
+  const f = await fixture();
+  const body =
+    '\n# Instructions\n\n```yaml\nmetadata:\n  version: "body-only"\n  tool_count: 99\n  catalog_digest: example\n```\n';
+  await writeFile(
+    join(f.sourceRoot, "SKILL.md"),
+    "---\nname: reverse-engineer-anything\ndescription: Inspect programs.\nmetadata:\n  version: '33'\n---\n" +
+      body,
+  );
+  await f.generate();
+  const generated = await readFile(join(f.outputRoot, "SKILL.md"), "utf8");
+  expect(generated.endsWith(body)).toBe(true);
+  expect(generated).toContain("version: '33'");
+  expect(generated).toContain("tool_count: 139");
+});
+
+it("rejects body-only versions instead of generating metadata inside examples", async () => {
+  const f = await fixture();
+  await writeFile(
+    join(f.sourceRoot, "SKILL.md"),
+    '---\nname: reverse-engineer-anything\ndescription: Inspect programs.\n---\n\n```yaml\nmetadata:\n  version: "body-only"\n```\n',
+  );
+  await expect(f.generate()).rejects.toMatchObject({
+    stderr: expect.stringContaining("Missing authored skill version"),
   });
 });

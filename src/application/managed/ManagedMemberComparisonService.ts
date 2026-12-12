@@ -1,177 +1,167 @@
-import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
-
-import { z } from "zod";
+import { unknownTarget } from "../../domain/targetIdentity.js";
+import {
+  resolveEvidenceRequest,
+  type EvidenceLookup,
+} from "../EvidenceInputResolver.js";
+import type { ExecutionOptions } from "../../ports/AnalysisProvider.js";
 
 import {
   compareManagedMembers,
-  managedMemberComparisonResultSchema,
-  parseManagedMemberEvidence,
-  type CompareManagedMembersInput,
+  compareManagedMembersRequestSchema,
+  type ManagedMemberComparisonResult,
 } from "../../domain/managed/managedMemberComparison.js";
-import { AnalysisProtocolError } from "../../domain/analysisErrorCore.js";
-import { EvidenceIntegrityError } from "../../domain/evidenceErrors.js";
-import { type AnalysisError } from "../../domain/analysisErrorBase.js";
+import { readManagedMemberEvidence } from "../../domain/managed/managedMemberComparisonMatch.js";
+import { AnalysisInputError } from "../../domain/analysisErrorCore.js";
+import type { AnalysisError } from "../../domain/analysisErrorBase.js";
 import { createEvidence, type Evidence } from "../../domain/evidence.js";
-import { jsonValueSchema } from "../../domain/jsonValue.js";
-import { parseBinaryTarget } from "../BinaryTargetResolver.js";
+import type { JsonValue } from "../../domain/jsonValue.js";
 import { err, ok, type Result } from "../../domain/result.js";
-import { inspectManagedMembersBytes } from "../../dotnet/ManagedMemberInspector.js";
-import {
-  MANAGED_STATIC_PROVIDER,
-  MANAGED_WORKFLOW_PROVIDER,
-} from "../InvestigationProviders.js";
-import { workflowInputError } from "../workflowInputError.js";
+import { MANAGED_WORKFLOW_PROVIDER } from "../../domain/investigationProviders.js";
+import { inferredWorkflowObservation } from "../InferredWorkflowObservation.js";
+import type { InvestigationWorkflowExecution } from "../investigation/InvestigationWorkflows.js";
+import { workflowUnknownInput } from "../investigation/WorkflowUnknown.js";
 
-/** Compare managed members from input parsed by a trusted adapter. */
-export const compareManagedMembersEvidenceValidated = (
-  input: CompareManagedMembersInput,
-): Result<Evidence, AnalysisError> => {
-  const operation = "compare_managed_members";
-  try {
-    const left = parseManagedMemberEvidence(input.left);
-    const right = parseManagedMemberEvidence(input.right);
-    const result = compareManagedMembers(
-      { evidenceId: left.evidenceId, result: left.result },
-      { evidenceId: right.evidenceId, result: right.result },
-    );
-    return ok(createManagedMemberComparisonEvidence(input, result));
-  } catch (cause: unknown) {
-    return workflowFailure(operation, cause);
-  }
-};
-
-interface ManagedMemberComparisonPathDependencies {
-  readonly resolveTarget: typeof parseBinaryTarget;
-  readonly readBytes: (path: string) => Promise<Buffer>;
+export interface ManagedMemberComparisonExecution {
+  readonly evidence: Evidence;
+  readonly summary: ManagedMemberComparisonResult["summary"];
+  readonly sources: readonly [Evidence, Evidence];
 }
 
-const DEFAULT_PATH_DEPENDENCIES: ManagedMemberComparisonPathDependencies = {
-  resolveTarget: parseBinaryTarget,
-  readBytes: readFile,
-};
+/**
+ * The local paths a caller selected for each side and the inspection fields
+ * both sides were inspected with, recorded as comparison request facts.
+ */
+export interface ManagedMemberComparisonSelection {
+  readonly leftPath: string;
+  readonly rightPath: string;
+  readonly inspection: Readonly<Record<string, JsonValue>>;
+}
 
-/** Inspect two local PE artifacts and return one derived comparison Evidence. */
-export const compareManagedMemberPaths = async (
-  input: {
-    readonly leftPath: string;
-    readonly rightPath: string;
-  },
-  dependencies: ManagedMemberComparisonPathDependencies = DEFAULT_PATH_DEPENDENCIES,
-): Promise<Result<Evidence, AnalysisError>> => {
+/** Authenticate both source records, then compare their parsed observations. */
+export const executeManagedMemberComparison = (
+  input: unknown,
+  lookup?: EvidenceLookup,
+  options: Pick<ExecutionOptions, "signal"> & {
+    readonly selection?: ManagedMemberComparisonSelection;
+  } = {},
+): Result<ManagedMemberComparisonExecution, AnalysisError> => {
   const operation = "compare_managed_members";
-  try {
-    const [leftTarget, rightTarget] = await Promise.all([
-      dependencies.resolveTarget(input.leftPath),
-      dependencies.resolveTarget(input.rightPath),
-    ]);
-    // Report an unopenable path like every other path-based command does,
-    // with the failed path and constraint, rather than a bare input error.
-    if (!leftTarget.ok) return err(leftTarget.error);
-    if (!rightTarget.ok) return err(rightTarget.error);
-    const [leftBytes, rightBytes] = await Promise.all([
-      dependencies.readBytes(leftTarget.value.path),
-      dependencies.readBytes(rightTarget.value.path),
-    ]);
-    for (const [target, bytes] of [
-      [leftTarget.value, leftBytes],
-      [rightTarget.value, rightBytes],
-    ] as const) {
-      const observedSha256 = createHash("sha256").update(bytes).digest("hex");
-      if (observedSha256 !== target.sha256)
-        return err(
-          new EvidenceIntegrityError(
-            `Managed artifact digest changed after open: expected ${target.sha256}, observed ${observedSha256} at ${target.path}`,
-          ),
-        );
-    }
-    const leftInspection = inspectManagedMembersBytes(
-      leftBytes,
-      leftTarget.value,
-    );
-    const rightInspection = inspectManagedMembersBytes(
-      rightBytes,
-      rightTarget.value,
-    );
-    const leftEvidence = createEvidence(
-      leftTarget.value,
-      MANAGED_STATIC_PROVIDER,
-      {
-        operation: "inspect_managed_members",
-        parameters: {},
-        result: jsonValueSchema.parse(leftInspection),
-        rawResult: null,
-        limitations: leftInspection.limitations,
-        locations: [{ kind: "artifact-path", path: leftTarget.value.path }],
-      },
-    );
-    const rightEvidence = createEvidence(
-      rightTarget.value,
-      MANAGED_STATIC_PROVIDER,
-      {
-        operation: "inspect_managed_members",
-        parameters: {},
-        result: jsonValueSchema.parse(rightInspection),
-        rawResult: null,
-        limitations: rightInspection.limitations,
-        locations: [{ kind: "artifact-path", path: rightTarget.value.path }],
-      },
-    );
-    const result = compareManagedMembers(
-      {
-        evidenceId: leftEvidence.evidence_id,
-        result: leftInspection,
-      },
-      {
-        evidenceId: rightEvidence.evidence_id,
-        result: rightInspection,
-      },
-    );
-    return ok(
-      createManagedMemberComparisonEvidence(
+  const request = resolveEvidenceRequest(
+    operation,
+    input,
+    compareManagedMembersRequestSchema,
+    lookup,
+    {
+      ...options,
+      // A detail-summary receipt is inspect_analysis_view Evidence; its
+      // parent_evidence_id is the inspect_managed_members record to compare.
+      completeProducers: ["inspect_managed_members"],
+    },
+  );
+  if (!request.ok) return request;
+  const left = readManagedMemberEvidence(request.value.input.left, "left");
+  if (!left.ok) return left;
+  const right = readManagedMemberEvidence(request.value.input.right, "right");
+  if (!right.ok) return right;
+  if (left.value.evidence.evidence_id === right.value.evidence.evidence_id)
+    return err(
+      new AnalysisInputError(operation, undefined, [
         {
-          left: leftEvidence,
-          right: rightEvidence,
+          path: ["right"],
+          reason: "invalid_value",
+          message: "Managed member Evidence must be distinct",
         },
-        result,
-      ),
+      ]),
     );
-  } catch (cause: unknown) {
-    return workflowFailure(operation, cause);
-  }
+  const result = compareManagedMembers(
+    {
+      evidenceId: left.value.evidence.evidence_id,
+      result: left.value.result,
+    },
+    {
+      evidenceId: right.value.evidence.evidence_id,
+      result: right.value.result,
+    },
+  );
+  const evidence = createManagedMemberComparisonEvidence(
+    left.value.evidence,
+    right.value.evidence,
+    result,
+    options.selection,
+  );
+  return ok({
+    evidence,
+    summary: result.summary,
+    sources: [left.value.evidence, right.value.evidence],
+  });
 };
 
-/** ECMA-335 representable limits for path-based member comparison. */
+/**
+ * Compare session-held inspections and keep members that remain unmatched or
+ * ambiguous as the comparison's residual unknown.
+ */
+export const compareManagedMembersExecution = (
+  input: unknown,
+  lookup: EvidenceLookup,
+  options: Pick<ExecutionOptions, "signal">,
+): Result<InvestigationWorkflowExecution, AnalysisError> => {
+  const compared = executeManagedMemberComparison(input, lookup, options);
+  if (!compared.ok) return compared;
+  const { evidence, sources, summary } = compared.value;
+  if (summary.unknown === 0)
+    return ok({ evidence, sources, unknown: undefined });
+  const unknown = workflowUnknownInput(evidence.evidence_id, {
+    question:
+      "Which managed members remain unmatched or ambiguous across these versions?",
+    severity: "medium",
+    domain: "managed-member-comparison",
+    required_authority: "shipped-artifact",
+    required_confidence: "observed",
+    required_environment: null,
+    recommended_probes: [
+      {
+        operation: "inspect_managed_members",
+        rationale:
+          "Review the inspection Evidence coverage and limit diagnostics; this operation has no page override, so unresolved members must remain unknown.",
+      },
+    ],
+    relationships: [],
+  });
+  return unknown.ok
+    ? ok({ evidence, sources, unknown: unknown.value })
+    : unknown;
+};
 
 const createManagedMemberComparisonEvidence = (
-  parameters: Pick<CompareManagedMembersInput, "left" | "right">,
-  result: z.infer<typeof managedMemberComparisonResultSchema>,
+  left: Evidence,
+  right: Evidence,
+  result: ManagedMemberComparisonResult,
+  selection?: ManagedMemberComparisonSelection,
 ): Evidence =>
-  createEvidence(undefined, MANAGED_WORKFLOW_PROVIDER, {
-    predicateType: "rea.managed-member-comparison",
-    operation: "compare_managed_members",
-    parameters: {
-      left_evidence_id: parameters.left.evidence_id,
-      right_evidence_id: parameters.right.evidence_id,
+  createEvidence(
+    unknownTarget("derived-from-linked-evidence"),
+    MANAGED_WORKFLOW_PROVIDER,
+    {
+      predicateType: "rea.managed-member-comparison",
+      operation: "compare_managed_members",
+      parameters: {
+        left_evidence_id: left.evidence_id,
+        right_evidence_id: right.evidence_id,
+        ...(selection === undefined
+          ? {}
+          : {
+              left_path: selection.leftPath,
+              right_path: selection.rightPath,
+              ...selection.inspection,
+            }),
+      },
+      ...inferredWorkflowObservation(result),
+      locations:
+        selection === undefined
+          ? []
+          : [
+              { kind: "artifact-path", path: selection.leftPath },
+              { kind: "artifact-path", path: selection.rightPath },
+            ],
     },
-    result: jsonValueSchema.parse(result),
-    rawResult: null,
-    confidence: "inferred",
-    authority: "analyst-inference",
-    environment: null,
-    limitations: result.limitations,
-    evidenceLinks: result.evidence_links,
-  });
-
-const workflowFailure = (
-  operation: string,
-  cause: unknown,
-): Result<never, AnalysisError> =>
-  err(
-    cause instanceof z.ZodError || cause instanceof TypeError
-      ? workflowInputError(operation, cause)
-      : new AnalysisProtocolError(
-          "Managed member comparison produced an invalid result",
-          { cause },
-        ),
   );

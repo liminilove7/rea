@@ -1,3 +1,9 @@
+import {
+  requireMcpEvidenceBundle,
+  requireMcpToolError,
+  requireMcpLifecycleResult,
+  requireMcpEvidenceResult,
+} from "./mcp-verifier-results.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -6,28 +12,20 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { parseBinaryTarget } from "../../dist/application/BinaryTargetResolver.js";
 import { createAnalysisProfile } from "../../dist/domain/analysisProfile.js";
-import {
-  createAnalysisSnapshotEntry,
-  parseAnalysisSnapshot,
-  serializeAnalysisSnapshot,
-  snapshotBinding,
-  snapshotTarget,
-} from "../../dist/domain/analysisSnapshot.js";
-import { createEvidence } from "../../dist/domain/evidence.js";
-import { createEvidenceBundle } from "../../dist/domain/evidenceBundle.js";
-import { requireMcpResult } from "./mcp-verifier-results.mjs";
+import { serializeAnalysisSnapshot } from "../../dist/domain/analysisSnapshot.js";
+import { createLegacyGhidraSnapshot } from "./ghidra-legacy-snapshot-e2e.mjs";
+import { completeEvidenceCliArguments } from "./complete-evidence.mjs";
 
 /** Reject a valid older snapshot whose instruction-only collector omitted a real edge. */
 export async function verifyLegacyGhidraReferenceSnapshot(
   client,
   { target, procedure, omittedEdge, entrypoint, env },
 ) {
-  const bundle = requireMcpResult(
+  const bundle = requireMcpEvidenceBundle(
     await client.callTool({
       name: "get_evidence_bundle",
       arguments: {},
     }),
-    "get_evidence_bundle",
   );
   const observed = bundle.records.find(
     (record) =>
@@ -35,23 +33,22 @@ export async function verifyLegacyGhidraReferenceSnapshot(
       record.parameters.procedure === procedure,
   );
   assert.ok(observed);
-  const { function_references: coverage, ...legacyParameters } =
-    observed.analysis_profile.parameters;
-  assert.equal(
-    typeof coverage,
-    "string",
-    "Reference semantics must participate in snapshot identity",
+  // A snapshot from an earlier bridge: same profile, another producer digest.
+  const { producer } = observed.analysis_profile.parameters;
+  assert.match(
+    producer?.sources_sha256 ?? "",
+    /^[0-9a-f]{64}$/u,
+    "The producer identity must participate in snapshot identity",
   );
-  const legacyProfile = createAnalysisProfile(
-    observed.provider,
-    legacyParameters,
-  );
+  const legacyProfile = createAnalysisProfile(observed.provider, {
+    ...observed.analysis_profile.parameters,
+    producer: { ...producer, sources_sha256: "0".repeat(64) },
+  });
   assert.notEqual(legacyProfile.digest, observed.analysis_profile.digest);
-  const parsed = await parseBinaryTarget(
-    target.path,
-    process.cwd(),
-    process.arch,
-  );
+  const parsed = await parseBinaryTarget(target.path, {
+    cwd: process.cwd(),
+    hostArchitecture: process.arch,
+  });
   if (!parsed.ok) throw parsed.error;
   const nativeTarget = parsed.value;
   const result = structuredClone(observed.normalized_result);
@@ -66,38 +63,11 @@ export async function verifyLegacyGhidraReferenceSnapshot(
     result.incoming_references.length,
     observed.normalized_result.incoming_references.length - 1,
   );
-  const evidence = createEvidence(nativeTarget, observed.provider, {
-    operation: observed.operation,
-    parameters: observed.parameters,
+  const snapshot = createLegacyGhidraSnapshot({
+    nativeTarget,
+    observed,
     result,
-    rawResult: result,
-    analysisProfile: legacyProfile,
-    limitations: observed.limitations,
-    locations: observed.locations,
-  });
-  const binding = snapshotBinding(legacyProfile);
-  const identity = snapshotTarget(nativeTarget);
-  const snapshot = parseAnalysisSnapshot({
-    target: identity,
-    binding,
-    entries: [
-      createAnalysisSnapshotEntry({
-        target: identity,
-        binding,
-        operation: observed.operation,
-        parameters: observed.parameters,
-        execution: {
-          result,
-          rawResult: result,
-          provider: observed.provider,
-          analysisProfile: legacyProfile,
-          limitations: observed.limitations,
-          locations: observed.locations,
-          subject: nativeTarget,
-        },
-      }),
-    ],
-    evidence_bundle: createEvidenceBundle([evidence]),
+    legacyProfile,
   });
   assert.equal(
     snapshot.entries.length,
@@ -107,7 +77,7 @@ export async function verifyLegacyGhidraReferenceSnapshot(
   const path = join(env.TMPDIR, `legacy-reference-${randomUUID()}.json`);
   await writeFile(path, serializeAnalysisSnapshot(snapshot), { flag: "wx" });
   try {
-    const session = requireMcpResult(
+    const session = requireMcpLifecycleResult(
       await client.callTool({ name: "binary_session", arguments: {} }),
       "binary_session",
     );
@@ -120,25 +90,25 @@ export async function verifyLegacyGhidraReferenceSnapshot(
       },
     });
     assert.equal(reply.isError, true);
-    const mcpRejection = reply.structuredContent.error;
+    const mcpRejection = requireMcpToolError(reply);
     assert.equal(mcpRejection.code, "evidence_integrity_mismatch");
-    assert.match(mcpRejection.details.reason, /profile_mismatch/u);
-    assert.match(
-      mcpRejection.remediation.action,
-      /without this snapshot.*fresh snapshot/u,
-    );
+    assert.deepEqual(mcpRejection.details.binding_mismatch.profile_digest, {
+      snapshot: legacyProfile.digest,
+      selected: observed.analysis_profile.digest,
+    });
+    assert.match(mcpRejection.remediation.action, /fresh snapshot/u);
     assert.deepEqual(
-      requireMcpResult(
+      requireMcpLifecycleResult(
         await client.callTool({ name: "binary_session", arguments: {} }),
         "binary_session",
       ),
       session,
       "A rejected snapshot must preserve the selected session",
     );
-    const retained = requireMcpResult(
+    const retained = requireMcpEvidenceResult(
       await client.callTool({
         name: "analyze_function",
-        arguments: { procedure },
+        arguments: { procedure, detail: "complete" },
       }),
       "analyze_function",
     );
@@ -155,14 +125,16 @@ export async function verifyLegacyGhidraReferenceSnapshot(
         process.execPath,
         [
           entrypoint,
-          "function",
-          target.path,
-          procedure,
-          "--provider",
-          "ghidra",
-          "--snapshot",
-          path,
-          "--json",
+          ...(await completeEvidenceCliArguments([
+            "function",
+            target.path,
+            procedure,
+            "--provider",
+            "ghidra",
+            "--snapshot",
+            path,
+            "--json",
+          ])),
         ],
         { env, timeout: 240000, maxBuffer: 72 * 1024 * 1024 },
       ),

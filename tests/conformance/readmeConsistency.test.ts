@@ -1,167 +1,191 @@
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
+import MarkdownIt from "markdown-it";
 import { describe, expect, it } from "vitest";
-import { SUPPORTED_CLIENT_DEFINITIONS } from "../../src/application/SupportedClients.js";
-import { PRODUCT_IDENTITY } from "../../src/identity.js";
+import { createTestTempDirectory } from "../fixtures/temporaryDirectory.js";
+import { processTest } from "../support/process/processFixture.js";
 
-const readmeLanguages = [
-  { path: "README.md", label: "English" },
-  { path: "README_zh.md", label: "简体中文" },
-  { path: "README_zh-TW.md", label: "繁體中文" },
-  { path: "README_ja.md", label: "日本語" },
-  { path: "README_ko.md", label: "한국어" },
-  { path: "README_tr.md", label: "Türkçe" },
-  { path: "README_ru.md", label: "Русский" },
-  { path: "README_vi.md", label: "Tiếng Việt" },
-  { path: "README_th.md", label: "ไทย" },
-  { path: "README_de.md", label: "Deutsch" },
-  { path: "README_es.md", label: "Español" },
-  { path: "README_fr.md", label: "Français" },
-  { path: "README_uk.md", label: "Українська" },
-  { path: "README_pl.md", label: "Polski" },
-  { path: "README_pt-BR.md", label: "Português (Brasil)" },
-  { path: "README_ar.md", label: "العربية" },
-  { path: "README_fa.md", label: "فارسی" },
-] as const;
+const markdown = new MarkdownIt({ html: true });
 
-const translatedReadmes = readmeLanguages
-  .map((language) => language.path)
-  .filter((path) => path !== "README.md");
+const markdownTokens = async (path: string) =>
+  markdown.parse(await readFile(resolve(path), "utf8"), {});
 
-const normalizedProse = (content: string): string =>
-  content.replace(/\s+/gu, " ").trim();
-
-const jsonExamples = (content: string): unknown[] =>
-  [...content.matchAll(/```json\s*([\s\S]*?)```/gu)].map((match): unknown =>
-    JSON.parse(match[1] ?? ""),
+const examples = async (path: string, languages: readonly string[]) =>
+  (await markdownTokens(path)).flatMap((token) =>
+    token.type === "fence" && languages.includes(token.info.trim())
+      ? [token.content.trim()]
+      : [],
   );
 
-const shellExamples = (content: string): string[] =>
-  [...content.matchAll(/```bash\s*([\s\S]*?)```/gu)].map((match) =>
-    (match[1] ?? "").trim(),
-  );
+const shellExamples = (path: string) => examples(path, ["bash", "sh"]);
 
-const linkedTargets = (content: string): string[] =>
-  [...content.matchAll(/\]\(([^)\s]+)\)/gu)]
-    .map((match) => match[1] ?? "")
-    .filter(
-      (target) =>
-        !target.startsWith("#") &&
-        !/^README(?:_[A-Za-z0-9-]+)?\.md$/u.test(target),
-    )
-    .sort();
+// GitHub's heading anchors: lowercase, drop punctuation, keep letters, marks,
+// numbers, connectors and zero-width joiners, and hyphenate spaces.
+const headingSlug = (text: string): string =>
+  text
+    .toLowerCase()
+    .replace(/(?!\u200c|\u200d)[^\p{L}\p{M}\p{N}\p{Pc} -]/gu, "")
+    .replaceAll(" ", "-");
 
 describe("onboarding documentation product facts", () => {
-  it.each(readmeLanguages)(
-    "links every available language from $path",
-    async ({ path, label }) => {
-      const content = await readFile(resolve(path), "utf8");
-      const selector = content.split("\n\n")[1] ?? "";
-      expect(selector).toContain(`**${label}**`);
-      for (const language of readmeLanguages) {
-        if (language.path !== path)
-          expect(selector).toContain(`[${language.label}](${language.path})`);
-      }
-    },
-  );
-
-  it("keeps detailed requirements and versioned MCP configuration aligned in the installation guide", async () => {
-    const content = await readFile(resolve("docs/installation.md"), "utf8");
-    expect(jsonExamples(content)).toContainEqual(
-      expect.objectContaining({
-        mcpServers: expect.objectContaining({
-          rea: expect.objectContaining({
-            command: "npx",
-            args: ["-y", PRODUCT_IDENTITY.registrationPackageSpecifier, "mcp"],
-          }),
-        }),
-      }),
-    );
-    expect(content).toContain("Node.js 22");
-    expect(content).toContain("macOS 12");
-    expect(content).toContain("Ubuntu 24.04");
-    expect(content).toContain("Fedora 41");
-    expect(content).toContain("Arch Linux");
-    expect(content).toContain("CachyOS");
-    for (const client of SUPPORTED_CLIENT_DEFINITIONS)
-      expect(content).toContain(client.displayName);
-  });
-
-  it.each(translatedReadmes)(
-    "keeps onboarding commands, linked guidance and structure aligned with English in %s",
-    async (path) => {
-      const [english, translated] = await Promise.all([
-        readFile(resolve("README.md"), "utf8"),
-        readFile(resolve(path), "utf8"),
-      ]);
-      expect(shellExamples(translated)).toEqual(shellExamples(english));
-      expect(linkedTargets(translated)).toEqual(linkedTargets(english));
-      const headingLevels = (content: string): number[] =>
-        [...content.matchAll(/^(#{1,6})\s/gmu)].map(
-          (match) => match[1]?.length ?? 0,
-        );
-      expect(headingLevels(translated)).toEqual(headingLevels(english));
-      expect(translated.match(/<summary>/gu)?.length).toBe(
-        english.match(/<summary>/gu)?.length,
-      );
-      expect(translated).toContain("Node.js 22.x");
-      expect(translated).toContain(">=22.19");
-      expect(translated).toContain("24.x");
-      expect(translated).toContain(">=24.11");
-      expect(translated).toContain("26+");
-      expect(translated).toContain("MCP-tool_catalog");
-    },
-  );
-
-  it("keeps both English CLI onboarding paths discoverable", async () => {
-    const content = await readFile(resolve("README.md"), "utf8");
-    expect(content).toMatch(
-      /\bnpx(?:\s+(?:--yes|-y))?\s+rea-agents(?:@[^\s]+)?\s+setup\b/u,
-    );
-    expect(content).toMatch(
-      /\bnpm\s+install\s+(?:--global|-g)\s+rea-agents\b/u,
-    );
-    expect(content).toContain("rea setup");
-  });
-
-  it("links to optional installer and unattended setup instructions", async () => {
-    const [readme, installation] = await Promise.all([
-      readFile(resolve("README.md"), "utf8"),
-      readFile(resolve("docs/installation.md"), "utf8"),
+  it("documents manual MCP registration with an absolute runtime and entry script", async () => {
+    const commands = await examples("docs/getting-started/installation.md", [
+      "json",
     ]);
-    expect(readme).toMatch(/\]\(docs\/installation\.md(?:#[^)]+)?\)/u);
-    const prose = normalizedProse(installation);
-    expect(prose).toContain(
-      "curl -fsSL https://raw.githubusercontent.com/morluto/rea/main/install.sh | bash",
-    );
-    expect(prose).toMatch(/\brea setup\b[^\n`]*--install-hopper\b/u);
-  });
-
-  it("documents explicit setup freshness and rollback", async () => {
-    const content = await readFile(resolve("docs/installation.md"), "utf8");
-    const prose = normalizedProse(content);
-    expect(prose).toMatch(
-      /\bnpx(?:\s+(?:--yes|-y))?\s+rea-agents@latest\s+setup\b/u,
-    );
-    expect(prose).toMatch(
-      /\bnpm exec (?:--yes|-y) --package=rea-agents@\d+\.\d+\.\d+ -- rea setup\b/u,
-    );
-  });
-
-  it("documents the published MCP Registry installation path", async () => {
-    const content = await readFile(resolve("docs/installation.md"), "utf8");
-    expect(content).toContain("MCP Registry");
-    expect(content).toContain("io.github.morluto/rea");
-    expect(jsonExamples(content)).toContainEqual(
+    expect(commands.map((value): unknown => JSON.parse(value))).toContainEqual(
       expect.objectContaining({
         mcpServers: expect.objectContaining({
           rea: expect.objectContaining({
-            command: "npx",
-            args: ["-y", PRODUCT_IDENTITY.registrationPackageSpecifier, "mcp"],
+            command: "/absolute/path/to/node",
+            args: ["/absolute/path/to/rea/scripts/rea.mjs", "mcp"],
           }),
         }),
       }),
     );
   });
+
+  it("keeps translated onboarding commands aligned with the English examples", async () => {
+    const inventory = JSON.parse(
+      await readFile(resolve("website/locales/languages.json"), "utf8"),
+    ) as { code: string; readme: string }[];
+    const translatedReadmes = inventory
+      .filter((language) => language.code !== "en")
+      .map((language) => language.readme);
+    const english = await shellExamples("README.md");
+    for (const path of translatedReadmes)
+      expect(await shellExamples(path), path).toEqual(english);
+  });
+
+  it("resolves every in-page README link to a rendered heading", async () => {
+    const inventory = JSON.parse(
+      await readFile(resolve("website/locales/languages.json"), "utf8"),
+    ) as { readme: string }[];
+    let checked = 0;
+    for (const { readme } of inventory) {
+      const tokens = await markdownTokens(readme);
+      const anchors = new Set<string>();
+      const repeats = new Map<string, number>();
+      const fragments: string[] = [];
+      for (const [index, token] of tokens.entries()) {
+        if (token.type === "heading_open") {
+          const slug = headingSlug(
+            (tokens[index + 1]?.children ?? [])
+              .filter(({ type }) => type === "text" || type === "code_inline")
+              .map(({ content }) => content)
+              .join(""),
+          );
+          const seen = repeats.get(slug) ?? 0;
+          repeats.set(slug, seen + 1);
+          anchors.add(seen === 0 ? slug : `${slug}-${String(seen)}`);
+        }
+        for (const html of [token, ...(token.children ?? [])].filter(
+          ({ type }) => type === "html_block" || type === "html_inline",
+        ))
+          for (const [, id] of html.content.matchAll(
+            /\s(?:id|name)="([^"]+)"/gu,
+          ))
+            anchors.add(id ?? "");
+        for (const child of token.children ?? []) {
+          const href =
+            child.type === "link_open" ? child.attrGet("href") : null;
+          if (typeof href === "string" && href.startsWith("#"))
+            fragments.push(decodeURIComponent(href.slice(1)));
+        }
+      }
+      expect(
+        fragments.filter((fragment) => !anchors.has(fragment)),
+        readme,
+      ).toEqual([]);
+      // Headings prove the file was parsed; a README may have no in-page links.
+      checked += repeats.size;
+    }
+    expect(checked).toBeGreaterThan(0);
+  });
+
+  it("keeps the zero-width non-joiners that GitHub retains in heading anchors", () => {
+    // Confirmed against GitHub's rendered Persian and Malayalam READMEs, which
+    // retain U+200C, so dropping it from only the heading or only the link
+    // breaks that link.
+    expect(headingSlug("REA چگونه کار می\u200cکند")).toBe(
+      "rea-چگونه-کار-می\u200cکند",
+    );
+    expect(headingSlug("Updating REA (CLI)")).toBe("updating-rea-cli");
+  });
+});
+
+describe("published performance evidence", () => {
+  const script = resolve(
+    "tests/support/analysis-efficiency/mcp-integer-report.mjs",
+  );
+  const report = resolve(
+    "docs/verification/analysis-efficiency/mcp-integer-allocation.md",
+  );
+  processTest(
+    "keeps generated report facts aligned with committed receipts",
+    async ({ processes }) => {
+      const result = await processes.run(process.execPath, [script, "--check"]);
+      expect(result.exitCode, result.stdout + result.stderr).toBe(0);
+    },
+  );
+  for (const section of ["normal", "heap"]) {
+    processTest(
+      `rejects stale ${section} measurements without rewriting the report`,
+      async ({ processes }) => {
+        const source = await readFile(report, "utf8");
+        const begin = `<!-- BEGIN:allocation-report:${section} -->`;
+        const end = `<!-- END:allocation-report:${section} -->`;
+        const start = source.indexOf(begin) + begin.length;
+        const finish = source.indexOf(end);
+        const block = source.slice(start, finish);
+        const stale = block.replace(/\d+\.\d{3}/u, (value) =>
+          (Number(value) + 1).toFixed(3),
+        );
+        expect(stale).not.toBe(block);
+        const path = resolve(
+          await createTestTempDirectory("rea-report-stale-"),
+          "report.md",
+        );
+        const content = source.slice(0, start) + stale + source.slice(finish);
+        await writeFile(path, content);
+        const result = await processes.run(process.execPath, [
+          script,
+          "--check",
+          "--markdown",
+          path,
+        ]);
+        expect(result.exitCode).not.toBe(0);
+        expect(result.stderr).toContain(
+          `Generated allocation report differs: ${section}`,
+        );
+        expect(await readFile(path, "utf8")).toBe(content);
+      },
+    );
+  }
+  processTest(
+    "refuses missing producer markers before writing",
+    async ({ processes }) => {
+      const source = await readFile(report, "utf8");
+      const content = source.replace(
+        "<!-- BEGIN:allocation-report:normal -->",
+        "",
+      );
+      expect(content).not.toBe(source);
+      const path = resolve(
+        await createTestTempDirectory("rea-report-marker-"),
+        "report.md",
+      );
+      await writeFile(path, content);
+      const result = await processes.run(process.execPath, [
+        script,
+        "--markdown",
+        path,
+      ]);
+      expect(result.exitCode).not.toBe(0);
+      expect(result.stderr).toContain(
+        "Expected one opening report marker: normal",
+      );
+      expect(await readFile(path, "utf8")).toBe(content);
+    },
+  );
 });

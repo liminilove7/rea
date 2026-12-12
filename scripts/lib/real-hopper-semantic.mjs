@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { requireFunctionDossierOracle } from "../../dist/application/RealHopperAssertions.js";
+
+import { requireFunctionDossierOracle } from "./real-hopper-assertions.mjs";
 
 /** Require truthful tri-state permissions from real Hopper memory regions. */
 export const requireTruthfulMemoryRegions = (segments) => {
@@ -11,15 +12,28 @@ export const requireTruthfulMemoryRegions = (segments) => {
     ...(Array.isArray(segment.sections) ? segment.sections : []),
   ]);
   for (const region of regions) {
+    if (
+      typeof region?.name !== "string" ||
+      region.name.length === 0 ||
+      typeof region.start !== "string" ||
+      typeof region.end !== "string"
+    ) {
+      throw new Error(
+        "list_segments omitted observed region identity or bounds",
+      );
+    }
     for (const permission of ["readable", "writable", "executable"]) {
-      if (![true, false, null].includes(region?.[permission])) {
-        throw new Error(`list_segments omitted tri-state ${permission}`);
+      if (region[permission] !== null) {
+        throw new Error(
+          `list_segments invented or omitted unknown ${permission}`,
+        );
       }
     }
     if (
       region.provenance !== "hopper-public-python-api" ||
       region.permissions?.available !== false ||
-      typeof region.permissions.reason !== "string"
+      typeof region.permissions.reason !== "string" ||
+      region.permissions.reason.length === 0
     ) {
       throw new Error("list_segments omitted permission provenance");
     }
@@ -46,7 +60,7 @@ export function requireBridgeProgress(updates) {
     );
 }
 
-/** Require one sanitized invalid-request diagnostic from the real bridge. */
+/** Require one sanitized selector-miss diagnostic from the real bridge. */
 export function requireBridgeDiagnostic(chunks) {
   const diagnostics = chunks
     .join("")
@@ -57,7 +71,7 @@ export function requireBridgeDiagnostic(chunks) {
     !diagnostics.some(
       (diagnostic) =>
         diagnostic.type === "bridge-diagnostic" &&
-        diagnostic.category === "invalid_request" &&
+        diagnostic.category === "selector_not_found" &&
         diagnostic.message.includes(
           "Unknown Hopper address or name: __rea_missing_procedure__",
         ),
@@ -107,7 +121,7 @@ export async function verifyRealHopperFixture({
       },
       options,
     ),
-    "set_comment fixture marker",
+    "set_comment",
   );
   if (commentSet !== true)
     throw new Error("Hopper did not read back the fixture comment marker");
@@ -134,13 +148,26 @@ export async function verifyRealHopperFixture({
     await client.callTool(
       {
         name: "procedure_references",
-        arguments: { procedure: entry.address, direction: "outgoing" },
+        arguments: {
+          detail: "complete",
+          procedure: entry.address,
+          direction: "outgoing",
+        },
       },
       options,
     ),
-    "procedure_references native calls",
+    "procedure_references",
   );
   assert.deepEqual(entryDossier.unresolved_calls, observed.unresolved_calls);
+  assert.equal(
+    observed.reference_kinds_available,
+    false,
+    "Hopper's partial CallReference observations do not expose detailed reference kinds",
+  );
+  assert.ok(
+    Array.isArray(observed.unresolved_calls),
+    "procedure_references omitted its observed unresolved CallReference results",
+  );
   for (const call of calls) {
     assert.equal(call.call.provider_type, 2);
     assert.equal(
@@ -183,13 +210,13 @@ export async function verifyRealHopperFixture({
   );
   return {
     procedures: { main, entry, branch, leaf },
-    entryComments: entryDossier.comments.returned,
-    entryStrings: entryDossier.referenced_strings.returned,
-    entryCallees: entryDossier.callees.returned,
-    branchCallees: branchDossier.callees.returned,
-    branchBlocks: branchDossier.basic_blocks.returned,
-    leafStrings: leafDossier.referenced_strings.returned,
-    leafNames: leafDossier.referenced_names.returned,
+    entryComments: entryDossier.comments.length,
+    entryStrings: entryDossier.referenced_strings.length,
+    entryCallees: entryDossier.callees.length,
+    branchCallees: branchDossier.callees.length,
+    branchBlocks: branchDossier.basic_blocks.length,
+    leafStrings: leafDossier.referenced_strings.length,
+    leafNames: leafDossier.referenced_names.length,
   };
 }
 
@@ -259,6 +286,7 @@ export async function resolveFixtureProcedure(
       {
         name: "search_procedures",
         arguments: {
+          detail: "complete",
           pattern: expectedName,
           mode: "literal",
           case_sensitive: true,
@@ -266,7 +294,7 @@ export async function resolveFixtureProcedure(
       },
       options,
     ),
-    `search_procedures ${expectedName}`,
+    "search_procedures",
   );
   const exactMatches = Array.isArray(matches)
     ? matches.filter(
@@ -287,19 +315,70 @@ export async function resolveFixtureProcedure(
 }
 
 /** Request the assembly evidence required by the fixture oracle. */
-export const analyzeFixtureProcedure = async (
+const analyzeFixtureProcedure = async (
   client,
   options,
   procedure,
   normalizedResult,
-) =>
-  normalizedResult(
+) => {
+  const reply = await client.callTool(
+    {
+      name: "analyze_function",
+      arguments: { procedure: procedure.address, detail: "complete" },
+    },
+    options,
+  );
+  const dossier = normalizedResult(reply, "analyze_function");
+  // Hopper declares caller/callee inventories as incomplete for every operation,
+  // so the fixture oracle must accept that declaration instead of demanding
+  // coverage the provider never claims.
+  const coverage = reply.structuredContent.relationship_coverage;
+  assert.equal(coverage?.status, "unknown");
+  assert.deepEqual(coverage.limited_directions, ["callers", "callees"]);
+  assert.equal(typeof coverage.reason, "string");
+  assert(coverage.reason.length > 0);
+  for (const facet of [
+    "pseudocode",
+    "assembly",
+    "comments",
+    "callers",
+    "callees",
+    "references",
+    "strings_names",
+    "cfg",
+  ])
+    assert.deepEqual(dossier.facet_availability[facet], { available: true });
+  const comparison = normalizedResult(
     await client.callTool(
       {
-        name: "analyze_function",
-        arguments: { procedure: procedure.address },
+        name: "compare_functions",
+        arguments: {
+          left: reply.structuredContent,
+          right: reply.structuredContent,
+        },
       },
       options,
     ),
-    `analyze_function ${procedure.name}`,
+    "compare_functions",
   );
+  // Unknown caller and callee discovery leaves the compared call sets as
+  // observations over an inventory whose completeness is unestablished, so the
+  // dimension reports that instead of claiming the calls are unchanged.
+  assert.deepEqual(
+    Object.fromEntries(
+      comparison.dimensions.map(({ dimension, status }) => [dimension, status]),
+    ),
+    {
+      identity: "unchanged",
+      pseudocode: "unchanged",
+      assembly: "unchanged",
+      comments: "unchanged",
+      calls: "unknown",
+      references: "unknown",
+      strings_names: "unchanged",
+      cfg: "unchanged",
+    },
+    JSON.stringify(comparison.dimensions),
+  );
+  return dossier;
+};

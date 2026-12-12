@@ -12,6 +12,9 @@ import {
   assertDenseSwitchDossier,
   assertDossier,
   assertLocalProcedureInfo,
+  assertProcedureInstructionSearchNoMatch,
+  assertProcedureMaskedScalarSearch,
+  assertProcedureScalarSearch,
   assertProviderText,
   assertReferenceMetadata,
   dossierSummary,
@@ -21,6 +24,10 @@ import {
 } from "./verify-real-ghidra-assertions.mjs";
 
 async function functionCall(client, operation, parameters) {
+  return (await functionObservationCall(client, operation, parameters)).value;
+}
+
+async function functionObservationCall(client, operation, parameters) {
   const input = parseGhidraFunctionInput(operation, parameters);
   if (!input.ok) throw input.error;
   const called = await client.callTool(operation, input.value);
@@ -45,7 +52,200 @@ async function inventoryCall(client, operation, parameters) {
     );
   const parsed = parseGhidraInventoryResult(operation, called.value);
   if (!parsed.ok) throw parsed.error;
-  return parsed.value;
+  return parsed.value.value;
+}
+
+/** The provider client sends the runtime budget; this direct client supplies it. */
+async function instructionSearch(
+  client,
+  parameters,
+  maxInstructions = 1_000_000,
+) {
+  const input = parseGhidraInventoryInput("search_instructions", parameters);
+  if (!input.ok) throw input.error;
+  const called = await client.callTool("search_instructions", {
+    ...input.value,
+    max_instructions: maxInstructions,
+  });
+  if (!called.ok)
+    throw new Error(
+      `Ghidra search_instructions failed for ${JSON.stringify(input.value)}: ${called.error.message}`,
+      { cause: called.error },
+    );
+  const parsed = parseGhidraInventoryResult(
+    "search_instructions",
+    called.value,
+  );
+  if (!parsed.ok) throw parsed.error;
+  return parsed.value.value;
+}
+
+/** Collect every page of one query, failing on a page that makes no progress. */
+async function instructionSearchPages(client, parameters, maxInstructions) {
+  const matches = [];
+  let cursor;
+  for (let page = 0; page < 10_000; page += 1) {
+    const result = await instructionSearch(
+      client,
+      cursor === undefined ? parameters : { ...parameters, cursor },
+      maxInstructions,
+    );
+    matches.push(...result.matches);
+    if (result.complete) return matches;
+    if (result.next_cursor === cursor)
+      throw new Error("Ghidra instruction search cursor made no progress");
+    cursor = result.next_cursor;
+  }
+  throw new Error("Ghidra instruction search did not complete");
+}
+
+/**
+ * Scalar, masked-scalar, signed-scalar, absent-value, mnemonic and operand
+ * The inventory switch exposes a narrow negative scalar through its default
+ * return on x86_64 and its unscaled frame accesses on AArch64.
+ */
+function signedSwitchScalar(architecture) {
+  if (architecture.startsWith("x86:")) return "-1";
+  if (architecture.startsWith("AARCH64:")) return "-4";
+  throw new Error(
+    `Ghidra signed scalar probe has no fixture expectation for ${architecture}`,
+  );
+}
+
+async function verifyScalarInstructionSearch(
+  client,
+  { switchProcedure, architecture },
+) {
+  const procedure = switchProcedure.address;
+  const scalar = await instructionSearch(client, {
+    scalar: "0x55",
+    procedure,
+  });
+  assertProcedureScalarSearch(scalar, {
+    procedureAddress: procedure,
+    expectedUnsigned: "0x55",
+    expectedSigned: "85",
+    label: "positive scalar",
+  });
+  const absent = await instructionSearch(client, {
+    scalar: "0x5a5a5a5a",
+    procedure,
+  });
+  assertProcedureInstructionSearchNoMatch(absent, "absent scalar");
+
+  const expectedSigned = signedSwitchScalar(architecture);
+  const signedMatch = await instructionSearch(client, {
+    scalar: expectedSigned,
+    procedure,
+  });
+  assertProcedureScalarSearch(signedMatch, {
+    procedureAddress: procedure,
+    expectedSigned,
+    requireSignedOnly: true,
+    label: "signed scalar",
+  });
+  const signedMiss = await instructionSearch(client, {
+    scalar: "-0x55",
+    procedure,
+  });
+  assertProcedureInstructionSearchNoMatch(
+    signedMiss,
+    "nonmatching signed scalar",
+  );
+
+  // The switch's 0x55 matches when the query's bit 32 and the operand's
+  // low nibble are masked out. Keeping bit 32 makes the same query miss.
+  const maskedQuery = { scalar: "0x100000050", procedure };
+  const mask = "0xfffffff0";
+  const maskedMatch = await instructionSearch(client, {
+    ...maskedQuery,
+    scalar_mask: mask,
+  });
+  assertProcedureMaskedScalarSearch(maskedMatch, {
+    procedureAddress: procedure,
+    mask,
+    expectedMasked: maskedQuery.scalar,
+    expectedUnsigned: "0x55",
+    expectedAddress: scalar.matches[0].address,
+  });
+  const unmaskedMiss = await instructionSearch(client, maskedQuery);
+  assertProcedureInstructionSearchNoMatch(
+    unmaskedMiss,
+    "unmasked scalar_mask control",
+  );
+  const maskedMiss = await instructionSearch(client, {
+    ...maskedQuery,
+    scalar_mask: "0x1fffffff0",
+  });
+  assertProcedureInstructionSearchNoMatch(
+    maskedMiss,
+    "nonmatching masked scalar",
+  );
+}
+
+async function verifyInstructionSearch(
+  client,
+  { leaf, switchProcedure, architecture },
+) {
+  await verifyScalarInstructionSearch(client, {
+    switchProcedure,
+    architecture,
+  });
+  const operand = await instructionSearch(client, {
+    operand: "0x55",
+    procedure: switchProcedure.address,
+  });
+  if (
+    operand.matches.length === 0 ||
+    operand.matches.some(
+      (match) => match.procedure?.address !== switchProcedure.address,
+    )
+  )
+    throw new Error("Ghidra operand search left its procedure scope");
+  const returns = await instructionSearch(client, {
+    mnemonic: "^ret[a-z]*$",
+    mode: "regex",
+  });
+  if (
+    !returns.complete ||
+    returns.truncated ||
+    !returns.matches.some((match) => match.procedure?.address === leaf.address)
+  )
+    throw new Error("Ghidra mnemonic regex search missed the leaf return");
+  // Pages bounded by match count and by instruction budget must both
+  // reproduce the unpaged result exactly.
+  const key = (match) => match.address;
+  const expected = returns.matches.map(key);
+  const byLimit = await instructionSearchPages(
+    client,
+    { mnemonic: "^ret[a-z]*$", mode: "regex", limit: 1 },
+    1_000_000,
+  );
+  const truncated = await instructionSearch(
+    client,
+    { mnemonic: "^ret[a-z]*$", mode: "regex" },
+    1,
+  );
+  if (
+    returns.searched.instructions > 1 &&
+    (!truncated.truncated || truncated.complete)
+  )
+    throw new Error("Ghidra instruction budget did not truncate the page");
+  if (truncated.budget.setting !== "ghidra.instruction_search_max_instructions")
+    throw new Error("Ghidra instruction budget did not name its setting");
+  const byBudget = await instructionSearchPages(
+    client,
+    { mnemonic: "^ret[a-z]*$", mode: "regex" },
+    Math.max(1, Math.floor(returns.searched.instructions / 7)),
+  );
+  for (const [label, paged] of [
+    ["limit", byLimit],
+    ["budget", byBudget],
+  ])
+    if (JSON.stringify(paged.map(key)) !== JSON.stringify(expected))
+      throw new Error(
+        `Ghidra instruction search ${label} pages did not reproduce the unpaged result`,
+      );
 }
 
 export async function verifyDebugFunctionOperations(
@@ -92,8 +292,7 @@ export async function verifyDebugFunctionOperations(
   if (
     instruction.status !== "decoded" ||
     instruction.length < 1 ||
-    instruction.bytes.length !== instruction.length * 2 ||
-    instruction.operands.length === 0
+    instruction.bytes.length !== instruction.length * 2
   )
     throw new Error("Structured native instruction facts drifted");
   const directSite = outgoing.references.find(
@@ -128,6 +327,11 @@ export async function verifyDebugFunctionOperations(
       "Ghidra read_function_instructions failed its complete fast-path contract",
     );
   assertEntryCallGraph({ branch, indirect, main, callees, callers });
+  await verifyInstructionSearch(client, {
+    leaf,
+    switchProcedure,
+    architecture: instruction.architecture,
+  });
   const { xrefOwners, xrefOwnerFailures } = await resolveXrefOwners(
     client,
     entryXrefs,
@@ -154,14 +358,66 @@ export async function verifyDebugFunctionOperations(
   const denseSwitchDossier = await functionCall(client, "analyze_function", {
     procedure: denseSwitchProcedure.address,
   });
-  if (process.platform === "linux" && process.arch === "x64")
-    assertDenseSwitchDossier(denseSwitchDossier, denseSwitchProcedure.address);
-  else
-    assertDossier(denseSwitchDossier, {
-      address: denseSwitchProcedure.address,
-      requireAssembly: true,
-      requireMultiBlock: true,
-    });
+  const terminalProcedure = requireProcedure(
+    procedures,
+    "rea_ghidra_inventory_terminal_call",
+  );
+  const terminalObservations = await Promise.all(
+    [
+      "procedure_info",
+      "procedure_assembly",
+      "read_function_instructions",
+      "procedure_pseudo_code",
+      "analyze_function",
+    ].map((operation) =>
+      functionObservationCall(client, operation, {
+        ...(operation === "analyze_function" ? {} : { document: null }),
+        procedure: terminalProcedure.address,
+      }),
+    ),
+  );
+  const terminalLimitations = terminalObservations.map((result) =>
+    result.limitations.find(
+      (limitation) =>
+        /terminal call at 0x[0-9a-f]+/i.test(limitation) &&
+        / to 0x[0-9a-f]+/i.test(limitation) &&
+        limitation.includes("abort") &&
+        limitation.includes("hasNoReturn=true"),
+    ),
+  );
+  if (
+    terminalLimitations.some((limitation) => limitation === undefined) ||
+    terminalLimitations.some(
+      (limitation) =>
+        !limitation.includes("external=") ||
+        !limitation.includes("thunk=") ||
+        !limitation.includes("fallthrough is excluded") ||
+        !limitation.includes("not an independent verification"),
+    )
+  )
+    throw new Error(
+      `Ghidra no-return boundary evidence was missing callee, address, or flag provenance: ${JSON.stringify(terminalObservations.map(({ limitations }) => limitations))}`,
+    );
+  const returningObservation = await functionObservationCall(
+    client,
+    "procedure_info",
+    { document: null, procedure: leaf.address },
+  );
+  if (
+    returningObservation.limitations.some((limitation) =>
+      limitation.includes("puts"),
+    )
+  )
+    throw new Error("Ghidra marked an ordinary returning call as terminal");
+  // The debug fixture is compiled -O0, and GCC 16 and later lower dense
+  // switches to compare chains at -O0, so this dossier asserts only its
+  // complete shape; the optimized jump-table variant proves dense jump-table
+  // completeness through assertDenseSwitchDossier.
+  assertDossier(denseSwitchDossier, {
+    address: denseSwitchProcedure.address,
+    requireAssembly: true,
+    requireMultiBlock: true,
+  });
   assertIndirectDossier(indirectDossier, leaf.address);
 
   const { cancellation, timeout } = await verifyRequestCancellationAndTimeout(
@@ -179,6 +435,8 @@ export async function verifyDebugFunctionOperations(
     instruction_window: {
       returned: instructionWindow.instructions.length,
     },
+    terminal_call_limitations: terminalLimitations,
+    returning_call_limitations: returningObservation.limitations,
     cancellation,
     timeout,
     concurrency: concurrent,
@@ -358,7 +616,7 @@ async function verifyRequestCancellationAndTimeout(client, entry) {
 }
 
 async function verifyConcurrentRequests(client, entry, leaf) {
-  const concurrent = await Promise.all([
+  await Promise.all([
     functionCall(client, "procedure_info", {
       document: null,
       procedure: entry.address,
@@ -368,9 +626,20 @@ async function verifyConcurrentRequests(client, entry, leaf) {
       address: leaf.address,
     }),
   ]);
-  if (concurrent.length !== 2)
-    throw new Error("Ghidra serial request queue lost a concurrent result");
-  return "serialized-two-results";
+  return "two-concurrent-requests-completed";
+}
+
+/** Prove dense jump-table completeness on the optimized jump-table fixture. */
+export async function verifyJumpTableDenseSwitch(client, procedures) {
+  const denseSwitchProcedure = requireProcedure(
+    procedures,
+    "rea_ghidra_inventory_dense_switch",
+  );
+  const dossier = await functionCall(client, "analyze_function", {
+    procedure: denseSwitchProcedure.address,
+  });
+  assertDenseSwitchDossier(dossier, denseSwitchProcedure.address);
+  return { dense_switch: dossierSummary(dossier) };
 }
 
 export async function verifyStrippedFunctionOperations(client, entryString) {
@@ -551,7 +820,100 @@ export async function verifyNativeTypeLayout(client, typeNames) {
     )
   )
     throw new Error("Nested union or enum layout drifted");
-  return { layout, payload, state };
+  const bitsSymbol = typeNames.find((item) =>
+    matchesSymbol(item.value, "rea_ghidra_inventory_bits"),
+  );
+  if (bitsSymbol === undefined)
+    throw new Error("Bit-field fixture symbol unavailable");
+  const bits = await functionCall(client, "inspect_native_data_type", {
+    document: null,
+    address: bitsSymbol.address,
+  });
+  const low = bits.fields.find((field) => field.name === "low");
+  if (
+    bits.kind !== "struct" ||
+    low?.bit_size !== 3 ||
+    low.bit_field?.declared_bit_size !== 3 ||
+    low.bit_field.component_type_lookup !== "not-found" ||
+    low.bit_field.base_type_lookup !== "equivalent"
+  )
+    throw new Error(`Bit-field identity unavailable: ${JSON.stringify(bits)}`);
+  const component = await functionCall(client, "inspect_native_data_type", {
+    document: null,
+    type: low.type_id,
+  });
+  const base = await functionCall(client, "inspect_native_data_type", {
+    document: null,
+    type: low.bit_field.base_type_id,
+  });
+  if (component.status !== "unavailable" || base.status !== "available")
+    throw new Error("Bit-field component or base lookup drifted");
+  return { layout, payload, state, bits, base };
+}
+
+/**
+ * Oracle for masked-byte-switch.S. The masked table has 256 readable bytes,
+ * the full `and #0xff` range. Ghidra 12.2 issue #10154 still leaves that
+ * branch unrecovered. The compare-bounded switch in the same object must
+ * recover, so a truncated table cannot explain the miss. A recovered masked
+ * switch fails the lane so the limitation can be removed with the fix.
+ */
+export async function verifyMaskedByteSwitch(client) {
+  const names = await inventoryCall(client, "list_names", {
+    document: null,
+    address: null,
+  });
+  const procedure = requireProcedure(names, "rea_masked_byte_switch");
+  const dossier = await functionCall(client, "analyze_function", {
+    procedure: procedure.address,
+  });
+  const pseudocode = await functionCall(client, "procedure_pseudo_code", {
+    document: null,
+    procedure: procedure.address,
+  });
+  const tables = dossier.native_api?.jump_tables ?? [];
+  if (tables.length !== 0)
+    throw new Error(
+      `Masked byte switch recovered a jump table: ${JSON.stringify(tables)}`,
+    );
+  if (
+    typeof pseudocode !== "string" ||
+    !pseudocode.includes("Could not recover jumptable") ||
+    !pseudocode.includes("Too many branches") ||
+    pseudocode.includes("case 0:")
+  )
+    throw new Error(
+      `Masked byte switch did not keep the unrecovered jump table: ${pseudocode}`,
+    );
+  const bounded = requireProcedure(names, "rea_bounded_byte_switch");
+  const boundedDossier = await functionCall(client, "analyze_function", {
+    procedure: bounded.address,
+  });
+  const boundedTable = boundedDossier.native_api?.jump_tables.find((item) =>
+    item.data_sources.some(
+      (source) => source.entry_size_bytes === 1 && source.entry_count === 4,
+    ),
+  );
+  if (boundedTable === undefined)
+    throw new Error(
+      `Compare-bounded byte switch did not recover: ${JSON.stringify(boundedDossier.native_api)}`,
+    );
+  for (let value = 0; value < 4; value += 1) {
+    const mapping = boundedTable.mappings.find(
+      (item) => item.case_value === value,
+    );
+    if (mapping === undefined || mapping.confidence !== "high")
+      throw new Error(
+        `Compare-bounded case ${value} was not verified: ${JSON.stringify(boundedTable)}`,
+      );
+  }
+  return {
+    address: procedure.address,
+    jump_tables: tables.length,
+    unrecovered: true,
+    bounded_address: bounded.address,
+    bounded_cases: boundedTable.mappings.length,
+  };
 }
 
 export async function verifyRelativeSwitch(client, procedures, entrySize) {
@@ -599,6 +961,113 @@ export async function verifyRelativeSwitch(client, procedures, entrySize) {
   }
   return {
     entry_size: entrySize,
+    dispatch_address: table.dispatch_address,
+    mappings: table.mappings.length,
+  };
+}
+
+/**
+ * Oracle for relative-switch-signed.S: signed halfword byte offsets from a base
+ * inside the case bodies, a CBZ route for the zero entry, and a B.CS bound.
+ */
+const SIGNED_RELATIVE_SWITCH_CASES = [
+  { value: 0, immediate: 200 },
+  { value: 1, immediate: 201 },
+  { value: 2, immediate: 202 },
+  { value: 3, immediate: 250 },
+  { value: 4, immediate: 204 },
+];
+
+export async function verifyRelativeSignedSwitch(client, selectorBias = 0) {
+  const names = await inventoryCall(client, "list_names", {
+    document: null,
+    address: null,
+  });
+  const procedure = requireProcedure(names, "rea_relative_switch_signed");
+  const dossier = await functionCall(client, "analyze_function", {
+    procedure: procedure.address,
+  });
+  const table = dossier.native_api?.jump_tables.find((item) =>
+    item.data_sources.some(
+      (source) =>
+        source.entry_size_bytes === 2 &&
+        source.entry_count === SIGNED_RELATIVE_SWITCH_CASES.length,
+    ),
+  );
+  if (table === undefined)
+    throw new Error(
+      `Exact signed halfword relative table unavailable: ${JSON.stringify(dossier.native_api)}`,
+    );
+  const expectedValues = SIGNED_RELATIVE_SWITCH_CASES.map(
+    ({ value }) => value + selectorBias,
+  );
+  if (
+    table.mappings.some(
+      (mapping) =>
+        mapping.case_value !== null &&
+        !expectedValues.includes(mapping.case_value),
+    )
+  )
+    throw new Error(
+      `Signed relative switch emitted an unsupported case label: ${JSON.stringify(table)}`,
+    );
+  if (table.mappings.length !== SIGNED_RELATIVE_SWITCH_CASES.length)
+    throw new Error(
+      `Signed relative switch has unexpected mappings: ${JSON.stringify(table)}`,
+    );
+  if (selectorBias !== 0) {
+    if (
+      !table.limitations.some((limitation) =>
+        limitation.includes("table indices are not proven"),
+      ) ||
+      !table.mappings.some((mapping) => mapping.case_value === null) ||
+      table.mappings.some((mapping) => mapping.case_value === selectorBias + 3)
+    )
+      throw new Error(
+        `Normalized selector must retain unknown case evidence: ${JSON.stringify(table)}`,
+      );
+  }
+  for (const { value: tableIndex, immediate } of SIGNED_RELATIVE_SWITCH_CASES) {
+    const value = tableIndex + selectorBias;
+    // Without a proven relationship between the machine index and the typed
+    // switch selector, the CBZ-only case must stay unknown rather than being
+    // assigned the normalized index or Ghidra's unreachable base destination.
+    if (selectorBias !== 0 && tableIndex === 3) continue;
+    const mapping = table.mappings.find((item) => item.case_value === value);
+    if (
+      mapping === undefined ||
+      mapping.confidence !== "high" ||
+      (selectorBias !== 0 &&
+        !mapping.evidence.some(
+          (evidence) => evidence.source === "ghidra-clang-case-token",
+        ))
+    )
+      throw new Error(
+        `Signed relative switch case ${value} was not verified: ${JSON.stringify(table)}`,
+      );
+    const instruction = await functionCall(
+      client,
+      "inspect_native_instruction",
+      { address: mapping.target_address },
+    );
+    if (
+      instruction.status !== "decoded" ||
+      !instruction.operands.some((operand) =>
+        operand.components.some(
+          (component) =>
+            component.kind === "immediate" &&
+            component.value === `0x${immediate.toString(16)}`,
+        ),
+      )
+    )
+      throw new Error(
+        `Signed relative switch target does not implement source case ${value}: ${JSON.stringify(instruction)}`,
+      );
+  }
+  return {
+    entry_size: 2,
+    signed: true,
+    selector_bias: selectorBias,
     dispatch_address: table.dispatch_address,
     mappings: table.mappings.length,
   };

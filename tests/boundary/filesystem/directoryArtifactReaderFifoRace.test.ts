@@ -1,7 +1,9 @@
+import { execFile } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
 import { expect, it } from "vitest";
@@ -11,6 +13,8 @@ import {
   spawnOwnedProviderProcess,
 } from "../../../src/process/ProviderProcess.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
+
+const run = promisify(execFile);
 
 it.skipIf(process.platform === "win32")(
   "rejects a FIFO replacement without blocking the owner process",
@@ -22,7 +26,7 @@ it.skipIf(process.platform === "win32")(
     );
     const readerModule = fileURLToPath(
       new URL(
-        "../../../dist/artifacts/DirectoryArtifactReader.js",
+        "../../../dist/resources/DirectoryArtifactReader.js",
         import.meta.url,
       ),
     );
@@ -49,5 +53,37 @@ it.skipIf(process.platform === "win32")(
       });
       expect(stopped.status).not.toBe("incomplete");
     }
+  },
+);
+
+it.skipIf(process.platform === "win32")(
+  "skips unsupported FIFO entries and continues through the directory",
+  async () => {
+    const root = await createTestTempDirectory("rea-directory-entry-fifo-");
+    await writeFile(join(root, "module.js"), "export {}\n");
+    await run("mkfifo", [join(root, "unsupported.fifo")]);
+    const probe = fileURLToPath(
+      new URL(
+        "../../fixtures/directoryReaderUnsupportedEntryProbe.mjs",
+        import.meta.url,
+      ),
+    );
+    const readerModule = fileURLToPath(
+      new URL(
+        "../../../dist/resources/DirectoryArtifactReader.js",
+        import.meta.url,
+      ),
+    );
+    // This probe only enumerates directory entries and has no descendants.
+    // Wait for its actual exit and keep a timeout in case enumeration blocks.
+    const { stdout } = await run(
+      process.execPath,
+      [probe, readerModule, root],
+      {
+        cwd: tmpdir(),
+        timeout: 5_000,
+      },
+    );
+    expect(stdout.trim()).toBe('["module.js"]');
   },
 );

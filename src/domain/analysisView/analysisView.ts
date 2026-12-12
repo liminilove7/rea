@@ -1,232 +1,133 @@
-import { z } from "zod";
-
+import { projectEvtxArchiveView } from "./evtxArchiveView.js";
+import { projectWebSourceLocationView } from "./webSourceLocationView.js";
+import { projectNativeProcedureReferencesView } from "./nativeProcedureReferencesView.js";
+import { projectPlaywrightTraceView } from "./playwrightTraceView.js";
+import { projectWebPageView } from "./webPageView.js";
+import { projectWebExecutionView } from "./webExecutionView.js";
+import { projectApktoolResourcesView } from "./apktoolResourcesView.js";
+import { projectAndroidReferencesView } from "./androidReferencesView.js";
+import { projectArtifactExtractionView } from "./artifactExtractionView.js";
+import { projectApiContractView } from "./apiContractView.js";
 import {
-  AnalysisInputError,
-  type AnalysisInputIssue,
-  AnalysisUnsupportedTargetError,
-} from "../analysisErrorCore.js";
+  isNativeObservationOperation,
+  NATIVE_OBSERVATION_OPERATIONS,
+} from "../native/nativeObservation.js";
+import { projectNativeObservationView } from "./nativeObservationView.js";
+import { projectRecordedArrayView } from "./recordedArrayView.js";
+import { projectEvidenceJsonView } from "./evidenceJsonView.js";
+import { projectNativeInstructionReferencesView } from "./nativeInstructionReferencesView.js";
+import { projectNativeValueTraceView } from "./nativeValueTraceView.js";
+import { projectDevicetreeView } from "./devicetreeView.js";
+import { projectEspNvsView } from "./espNvsView.js";
+import { projectFirmwareMmioView } from "./firmwareMmioView.js";
+import { projectFirmwareVectorTableView } from "./firmwareVectorTableView.js";
+import { projectLabviewArtifactView } from "./labviewArtifactView.js";
+import { projectUefiExtractionView } from "./uefiExtractionView.js";
+import { projectUefiFirmwareView } from "./uefiFirmwareView.js";
+import { projectApkSignatureView } from "./apkSignatureView.js";
+import { byteEntropySchema } from "../native/byteEntropy.js";
+import { projectErlangBeamView } from "./erlangBeamView.js";
+import { projectPythonPycView } from "./pythonPycView.js";
+import { projectDebPackageView } from "./debPackageView.js";
+import { projectNugetNupkgView } from "./nugetNupkgView.js";
+import { projectVsixPackageView } from "./vsixPackageView.js";
+import { projectBamlDocumentView } from "./bamlDocumentView.js";
+import { projectUniffiLibraryView } from "./uniffiLibraryView.js";
+import { projectProtobufDescriptorsView } from "./protobufDescriptorsView.js";
+import { projectManagedFeatureInventoryView } from "./managedFeatureInventoryView.js";
+import { projectOciImageLayoutView } from "./ociImageLayoutView.js";
+import { projectNativeExportsView } from "./nativeExportsView.js";
+import { projectPeImportsView } from "./peImportsView.js";
+import { projectPeResourcesView } from "./peResourcesView.js";
+import { projectElfDependenciesView } from "./elfDependenciesView.js";
+import { projectByteEntropyView } from "./byteEntropyView.js";
+import { createAnalysisViewResultReader } from "./analysisViewParent.js";
+import { projectJavaScriptRoutesView } from "./javascriptRoutesView.js";
+import { projectWebBundleView } from "./webBundleView.js";
+import { projectSourceToBundleView } from "./sourceToBundleView.js";
+import { projectEndpointComparisonView } from "./endpointComparisonView.js";
+import { projectFeatureTraceView } from "./featureTraceView.js";
+import { projectNativeFeatureTraceView } from "./nativeFeatureTraceView.js";
+import { projectBatchDecompileView } from "./batchDecompileView.js";
+import { projectGpuCodeObjectsView } from "./gpuCodeObjectsView.js";
+import { projectModelArtifactView } from "./modelArtifactView.js";
+import { projectCommandObservationView } from "./commandObservationView.js";
+import { projectFridaSessionStatusView } from "./fridaSessionStatusView.js";
+import { projectGoBinaryView } from "./goBinaryView.js";
+import { projectRustBinaryView } from "./rustBinaryView.js";
+import { projectCycloneDxView } from "./cyclonedxView.js";
+import { projectNativeFunctionMatchingView } from "./nativeFunctionMatchingView.js";
+import { projectNativeInventoryView } from "./nativeInventoryView.js";
+import {
+  isNativeInventoryOperation,
+  NATIVE_INVENTORY_OPERATIONS,
+} from "../native/nativeInventory.js";
+import { ANALYSIS_EVIDENCE_PREDICATE } from "../evidence.js";
+import { NATIVE_FUNCTION_MATCHING_PREDICATE } from "../native/functionMatching.js";
+import { z } from "zod";
+import { projectBrowserScenarioView } from "./browserScenarioView.js";
+import { projectNativeLoadImageView } from "./nativeLoadImageView.js";
+import { projectDesktopApplicationView } from "./desktopApplicationView.js";
+
+import { AnalysisInputError } from "../analysisErrorCore.js";
+import {
+  INSPECT_ANALYSIS_VIEW_OPERATION,
+  analysisViewInputError,
+} from "./analysisViewErrors.js";
 import { digestCanonicalValue } from "../canonicalDigest.js";
-import { digestSchema, prefixedDigestSchema } from "../digests.js";
-import { evidenceSchema } from "../evidence.js";
-import { jsonObjectSchema, jsonValueSchema } from "../jsonValue.js";
+import { prefixedDigestSchema } from "../digests.js";
 import { err, ok, type Result } from "../result.js";
 import type { AnalysisError } from "../analysisErrorBase.js";
-import { binaryLayoutSchema } from "../native/binaryLayout.js";
+import { safeParseOwnedBinaryLayout } from "../native/binaryLayout.js";
+import { functionDossierSchema } from "../native/functionDossier.js";
 import {
   parseOwnedJavaScriptApplicationAnalysisSteps,
   type JavaScriptApplicationAnalysisResult,
 } from "../javascript/javascriptApplicationAnalysis.js";
-import { analysisInputErrorFromIssues } from "../inputIssueProjection.js";
 import { projectBinaryLayoutView } from "./binaryLayoutView.js";
 import { projectJavaScriptApplicationView } from "./javascriptApplicationView.js";
+import {
+  createApiSurfaceAccumulator,
+  projectWebNetworkApiSurfaceView,
+} from "./webNetworkApiSurfaceView.js";
+import { projectProcedurePseudocodeView } from "./procedurePseudocodeView.js";
+import { projectNativeFunctionView } from "./nativeFunctionView.js";
+import { projectEvmInterfaceView } from "./evmInterfaceView.js";
+import { projectArtifactInventoryView } from "./artifactInventoryView.js";
+import { projectManagedArtifactView } from "./managedArtifactView.js";
+import { projectManagedMemberView } from "./managedMemberView.js";
+import { projectWasmArtifactView } from "./wasmArtifactView.js";
+import { projectMachoView } from "./machoView.js";
+import { projectInterfaceBuilderView } from "./interfaceBuilderView.js";
+import { projectWebNetworkCaptureView } from "./webNetworkCaptureView.js";
+import type { WebNetworkApiSurfaceAccumulator } from "./WebNetworkApiSurfaceAccumulator.js";
+import type { EnvironmentManifestAccumulator } from "./EnvironmentManifestAccumulator.js";
+import type { EnvironmentStateAccumulator } from "./EnvironmentStateAccumulator.js";
+import { admitAnalysisViewData } from "./analysisViewDataAdmission.js";
+import {
+  createEnvironmentManifestAccumulator,
+  projectEnvironmentManifestView,
+} from "./environmentManifestView.js";
+import {
+  createEnvironmentStateAccumulator,
+  projectEnvironmentStateView,
+} from "./environmentStateView.js";
+import { projectEnvironmentCoverageView } from "./environmentCoverageView.js";
+import { projectPcapCaptureView } from "./pcapCaptureView.js";
+import { projectAndroidPackageView } from "./androidPackageView.js";
+import { projectAndroidSymbolSummary } from "./androidSymbolView.js";
+import { projectAndroidClassView } from "./androidClassView.js";
+import { projectAndroidJniView } from "./androidJniView.js";
+import { projectDartAotView } from "./dartAotView.js";
+import { projectIl2cppMetadataView } from "./il2cppMetadataView.js";
 
-/** Public name of the selected-view workflow. */
-export const INSPECT_ANALYSIS_VIEW_OPERATION = "inspect_analysis_view" as const;
-
-const summaryViewSchema = z.strictObject({ kind: z.literal("summary") });
-const facetViewSchema = z.strictObject({
-  kind: z.literal("facet"),
-  facet: z.enum(["mitigations", "linkage"]),
-});
-const itemSelectorSchema = z.union([
-  z.strictObject({ index: z.number().int().nonnegative() }),
-  z.strictObject({ name: z.string() }),
-  z.strictObject({
-    path: z
-      .string()
-      .describe(
-        "Exact observed module path or original source-map reference from a module page; an empty reference is valid.",
-      ),
-  }),
-  z.strictObject({ node_id: prefixedDigestSchema("jag_node") }),
-]);
-const itemViewSchema = z
-  .strictObject({
-    kind: z.literal("item"),
-    collection: z.enum(["sections", "symbols", "modules"]),
-    selector: itemSelectorSchema,
-  })
-  .superRefine((value, context) => {
-    const selector = value.selector;
-    if (value.collection === "modules") {
-      if (!("path" in selector) && !("node_id" in selector))
-        context.addIssue({
-          code: "custom",
-          path: ["selector"],
-          message:
-            "Module items are selected by exact path or node_id, not index or name.",
-        });
-      return;
-    }
-    if (!("index" in selector) && !("name" in selector))
-      context.addIssue({
-        code: "custom",
-        path: ["selector"],
-        message:
-          "Section and symbol items are selected by index or exact name, not path or node_id.",
-      });
-  });
-const pageViewSchema = z.strictObject({
-  kind: z.literal("page"),
-  collection: z.enum(["sections", "symbols", "modules"]),
-  offset: z.number().int().nonnegative(),
-  limit: z.number().int().positive(),
-});
-
-/** Caller-selected projection of already completed analysis Evidence. */
-export const analysisViewRequestSchema = z.discriminatedUnion("kind", [
-  summaryViewSchema,
-  facetViewSchema,
-  itemViewSchema,
-  pageViewSchema,
-]);
-
-/** Inline Evidence or an exact same-session retained reference. */
-export const analysisViewSourceSchema = z.discriminatedUnion("kind", [
-  z.strictObject({
-    kind: z.literal("retained-evidence"),
-    evidence_id: prefixedDigestSchema("ev"),
-  }),
-  z.strictObject({
-    kind: z.literal("inline"),
-    evidence: evidenceSchema,
-  }),
-]);
-
-/** Public inspect_analysis_view input. */
-export const inspectAnalysisViewInputSchema = z.strictObject({
-  source: analysisViewSourceSchema,
-  view: analysisViewRequestSchema,
-});
-
-const coverageSchema = z.strictObject({
-  status: z.enum(["complete-within-view", "page", "empty"]),
-  examined: z.number().int().nonnegative(),
-  total: z.number().int().nonnegative(),
-  next_offset: z.number().int().nonnegative().nullable(),
-  exhausted: z.boolean(),
-});
-
-const artifactSchema = z.strictObject({
-  path: z.string().min(1),
-  sha256: digestSchema,
-});
-
-const layoutSummarySchema = z.strictObject({
-  bytes: z.number().int().nonnegative(),
-  format: z.literal("elf"),
-  architecture: z.strictObject({
-    machine: z.literal("EM_X86_64"),
-    bits: z.literal(64),
-    byte_order: z.literal("little"),
-  }),
-  image_type: z.enum(["ET_EXEC", "ET_DYN", "ET_REL"]),
-  entry: z.strictObject({
-    reported_value: z.string().min(1),
-    meaning: z.enum(["linked-virtual-address", "not-applicable", "absent"]),
-    execution_status: z.literal("unknown"),
-  }),
-  counts: z.strictObject({
-    sections: z.number().int().nonnegative(),
-    segments: z.number().int().nonnegative(),
-    symbols: z.number().int().nonnegative(),
-    relocations: z.number().int().nonnegative(),
-  }),
-  limitation_count: z.number().int().nonnegative(),
-});
-
-const javascriptSummarySchema = z.strictObject({
-  input_path: z.string().min(1),
-  format: z.enum(["asar", "directory"]),
-  root_artifact_sha256: digestSchema,
-  statistics: jsonObjectSchema,
-  electron: jsonObjectSchema,
-  coverage: jsonObjectSchema,
-  limitation_count: z.number().int().nonnegative(),
-});
-
-const viewResultBase = {
-  parent_evidence_id: prefixedDigestSchema("ev"),
-  parent_operation: z.enum([
-    "inspect_binary_layout",
-    "analyze_javascript_application",
-  ]),
-  parent_digest: digestSchema,
-  view_digest: digestSchema,
-  artifact: artifactSchema,
-  coverage: coverageSchema,
-  limitations: z.array(z.string()),
-  unknowns: z.array(z.string()),
-} as const;
-
-/** Projected facts for one selected view of retained analysis Evidence. */
-export const analysisViewResultSchema = z.discriminatedUnion("kind", [
-  z.strictObject({
-    kind: z.literal("summary"),
-    view: summaryViewSchema,
-    summary: z.union([layoutSummarySchema, javascriptSummarySchema]),
-    ...viewResultBase,
-  }),
-  z.strictObject({
-    kind: z.literal("facet"),
-    view: facetViewSchema,
-    facet: jsonValueSchema,
-    ...viewResultBase,
-  }),
-  z.strictObject({
-    kind: z.literal("item"),
-    view: itemViewSchema,
-    item: jsonValueSchema,
-    ...viewResultBase,
-  }),
-  z.strictObject({
-    kind: z.literal("page"),
-    view: pageViewSchema,
-    items: z.array(jsonValueSchema),
-    ...viewResultBase,
-  }),
-]);
-
-export type AnalysisViewRequest = z.output<typeof analysisViewRequestSchema>;
-export type InspectAnalysisViewInput = z.output<
-  typeof inspectAnalysisViewInputSchema
->;
-export type AnalysisViewResult = z.output<typeof analysisViewResultSchema>;
-export type AnalysisViewCoverage = z.output<typeof coverageSchema>;
-
-/** Parent record already resolved from inline Evidence or a session reference. */
-export interface AnalysisViewParent {
-  readonly evidenceId: string;
-  readonly operation: string;
-  readonly normalizedResult: unknown;
-  readonly limitations: readonly string[];
-}
-
-export {
-  completeWithinViewCoverage,
-  pageViewCoverage,
-} from "./analysisViewCoverage.js";
-
-/** Construct a typed input failure for one selected-view constraint. */
-export const analysisViewInputError = (
-  issues: readonly AnalysisInputIssue[],
-): AnalysisInputError =>
-  new AnalysisInputError(INSPECT_ANALYSIS_VIEW_OPERATION, undefined, issues);
-
-/** SHA-256 of the canonical projected JSON, excluding this digest field. */
-export const analysisViewDigest = (
-  projection: Omit<AnalysisViewResult, "view_digest">,
-): string => digestCanonicalValue(projection, "Analysis view");
-
-/** View payload before the content digest is attached. */
-export type UnsignedAnalysisView =
-  | Omit<
-      Extract<AnalysisViewResult, { readonly kind: "summary" }>,
-      "view_digest"
-    >
-  | Omit<Extract<AnalysisViewResult, { readonly kind: "facet" }>, "view_digest">
-  | Omit<Extract<AnalysisViewResult, { readonly kind: "item" }>, "view_digest">
-  | Omit<Extract<AnalysisViewResult, { readonly kind: "page" }>, "view_digest">;
+import type { AnalysisViewParent } from "./analysisViewParent.js";
+import type { AnalysisViewRequest } from "./analysisViewRequest.js";
+import {
+  analysisViewResultSchema,
+  type AnalysisViewResult,
+  type UnsignedAnalysisView,
+} from "./analysisViewResult.js";
 
 /** Attach the content digest that must change when projected bytes change. */
 export const sealAnalysisView = (
@@ -234,74 +135,237 @@ export const sealAnalysisView = (
 ): AnalysisViewResult =>
   analysisViewResultSchema.parse({
     ...projection,
-    view_digest: analysisViewDigest(projection),
+    view_digest: digestCanonicalValue(projection, "Analysis view"),
   });
 
-const parentDigest = (evidenceId: string): string => evidenceId.slice(3);
+const parentEvidenceIdSchema = prefixedDigestSchema("ev");
 
-const parseJavaScriptParent = (
+const safeParseJavaScriptParent = (
   input: unknown,
-): Result<JavaScriptApplicationAnalysisResult, AnalysisError> => {
+): z.ZodSafeParseResult<JavaScriptApplicationAnalysisResult> => {
   try {
-    // Only the existing realm-private graph proofs permit reuse. Imported or
-    // merely frozen graphs still receive full canonical validation.
+    // The format owner authenticates imported results completely before reuse;
+    // mutable or merely frozen inputs still receive canonical validation.
     const steps = parseOwnedJavaScriptApplicationAnalysisSteps(input);
     let step = steps.next();
     while (!step.done) step = steps.next();
-    return ok(step.value);
+    return { success: true, data: step.value };
   } catch (cause: unknown) {
     if (!(cause instanceof z.ZodError)) throw cause;
-    return err(
-      analysisInputErrorFromIssues(
-        INSPECT_ANALYSIS_VIEW_OPERATION,
-        cause.issues.map((issue) => ({
-          ...issue,
-          path: ["source", "normalized_result", ...issue.path],
-        })),
-        { source: { normalized_result: input } },
-        { cause },
-      ),
-    );
+    return {
+      success: false,
+      error: cause as z.ZodError<JavaScriptApplicationAnalysisResult>,
+    };
   }
 };
 
+/**
+ * Every parent reads as an exact Evidence JSON page, so a parent without a
+ * projector for the requested view refuses the view kind, not the record.
+ */
 const unsupportedParent = (
   parent: AnalysisViewParent,
-): AnalysisUnsupportedTargetError =>
-  new AnalysisUnsupportedTargetError(
+  view: AnalysisViewRequest,
+): AnalysisInputError =>
+  new AnalysisInputError(
     INSPECT_ANALYSIS_VIEW_OPERATION,
-    parentArtifactPath(parent),
-    `Parent Evidence operation ${JSON.stringify(parent.operation)} is not inspect_binary_layout or analyze_javascript_application.`,
+    {
+      conformsToInputContract: true,
+      userMessage: `Parent Evidence operation ${JSON.stringify(parent.operation)} does not support the ${JSON.stringify(view.kind)} analysis view.`,
+      remediationAction:
+        'To read this record, retry with view {"kind": "evidence-json"} and follow coverage.next_offset; the pages joined in offset order are the complete record. For a summary receipt, use its normalized_result.parent_evidence_id.',
+    },
+    [{ path: ["view", "kind"], reason: "invalid_value" }],
   );
 
-const parentArtifactPath = (parent: AnalysisViewParent): string => {
-  if (
-    typeof parent.normalizedResult === "object" &&
-    parent.normalizedResult !== null &&
-    "artifact" in parent.normalizedResult &&
-    typeof parent.normalizedResult.artifact === "object" &&
-    parent.normalizedResult.artifact !== null &&
-    "path" in parent.normalizedResult.artifact &&
-    typeof parent.normalizedResult.artifact.path === "string"
-  )
-    return parent.normalizedResult.artifact.path;
-  if (
-    typeof parent.normalizedResult === "object" &&
-    parent.normalizedResult !== null &&
-    "input_path" in parent.normalizedResult &&
-    typeof parent.normalizedResult.input_path === "string"
-  )
-    return parent.normalizedResult.input_path;
-  return parent.evidenceId;
+/** Named source owners for views that need no extra decoder or accumulator. */
+type RetainedViewProjector = (
+  parent: AnalysisViewParent,
+  view: AnalysisViewRequest,
+) => Result<UnsignedAnalysisView, AnalysisError>;
+
+/** Register a projector whose inferred result must be in the result union. */
+const retain = (
+  operation: string,
+  project: RetainedViewProjector,
+): readonly [string, RetainedViewProjector] => [operation, project];
+
+const retainParsed = <Value>(
+  operation: string,
+  parser: Parameters<typeof createAnalysisViewResultReader<Value>>[0],
+  project: (
+    parent: AnalysisViewParent,
+    value: Value,
+    view: AnalysisViewRequest,
+  ) => ReturnType<RetainedViewProjector>,
+): ReturnType<typeof retain> => {
+  const read = createAnalysisViewResultReader(parser);
+  return retain(operation, (parent, view) => {
+    const result = read(parent);
+    return result.ok ? project(parent, result.value, view) : result;
+  });
+};
+
+const retainedViewProjectors = new Map<string, RetainedViewProjector>([
+  retainParsed(
+    "inspect_byte_entropy",
+    byteEntropySchema,
+    projectByteEntropyView,
+  ),
+  retainParsed(
+    "inspect_binary_layout",
+    { safeParse: safeParseOwnedBinaryLayout },
+    projectBinaryLayoutView,
+  ),
+  retainParsed(
+    "analyze_javascript_application",
+    { safeParse: safeParseJavaScriptParent },
+    projectJavaScriptApplicationView,
+  ),
+  retainParsed(
+    "analyze_function",
+    functionDossierSchema,
+    projectNativeFunctionView,
+  ),
+  retain("inspect_web_network_capture", projectWebNetworkCaptureView),
+  retain("inspect_pcap_capture", projectPcapCaptureView),
+  retain("inspect_evtx_archive", projectEvtxArchiveView),
+  retain("procedure_pseudo_code", projectProcedurePseudocodeView),
+  retain("inspect_native_instruction", projectNativeInstructionReferencesView),
+  retain("trace_feature", projectNativeFeatureTraceView),
+  ...NATIVE_OBSERVATION_OPERATIONS.map((operation) =>
+    retain(operation, projectNativeObservationView),
+  ),
+  retain("procedure_references", projectNativeProcedureReferencesView),
+  retain("trace_native_values", projectNativeValueTraceView),
+  retain("inspect_erlang_beam", projectErlangBeamView),
+  retain("inspect_devicetree", projectDevicetreeView),
+  retain("inspect_esp_nvs", projectEspNvsView),
+  retain("inspect_firmware_mmio", projectFirmwareMmioView),
+  retain("inspect_firmware_vector_table", projectFirmwareVectorTableView),
+  retain("inspect_labview_artifact", projectLabviewArtifactView),
+  retain("inspect_uefi_firmware", projectUefiFirmwareView),
+  retain("extract_uefi_firmware", projectUefiExtractionView),
+  retain("inspect_native_exports", projectNativeExportsView),
+  retain("inspect_pe_imports", projectPeImportsView),
+  retain("inspect_pe_resources", projectPeResourcesView),
+  retain("inspect_elf_dependencies", projectElfDependenciesView),
+  retain("inspect_native_load_image", projectNativeLoadImageView),
+  retain("inspect_python_pyc", projectPythonPycView),
+  retain("inspect_deb_package", projectDebPackageView),
+  retain("inspect_nuget_nupkg", projectNugetNupkgView),
+  retain("inspect_vsix_package", projectVsixPackageView),
+  retain("inspect_baml", projectBamlDocumentView),
+  retain("inspect_uniffi_library", projectUniffiLibraryView),
+  retain("recover_protobuf_descriptors", projectProtobufDescriptorsView),
+  retain("inventory_managed_features", projectManagedFeatureInventoryView),
+  retain("inspect_oci_image_layout", projectOciImageLayoutView),
+  retain("frida_session_status", projectFridaSessionStatusView),
+  retain("gdb_console", projectCommandObservationView),
+  retain("inspect_with_objdump", projectCommandObservationView),
+  retain("inspect_go_binary", projectGoBinaryView),
+  retain("inspect_rust_binary", projectRustBinaryView),
+  ...NATIVE_INVENTORY_OPERATIONS.map((operation) =>
+    retain(operation, projectNativeInventoryView),
+  ),
+  retain("inspect_desktop_application", projectDesktopApplicationView),
+  retain("inspect_wasm_artifact", projectWasmArtifactView),
+  retain("inspect_macho", projectMachoView),
+  retain("decode_interface_builder", projectInterfaceBuilderView),
+  retain("inspect_evm_interface", projectEvmInterfaceView),
+  retain("inspect_managed_artifact", projectManagedArtifactView),
+  retain("inspect_managed_members", projectManagedMemberView),
+  retain("inspect_android_package", projectAndroidPackageView),
+  retain("inspect_android_class", projectAndroidClassView),
+  retain("inspect_android_method", projectAndroidSymbolSummary),
+  retain("inspect_android_jni_bindings", projectAndroidJniView),
+  retain("capture_browser_scenario", projectBrowserScenarioView),
+  retain("inspect_dart_aot", projectDartAotView),
+  retain("inspect_il2cpp_metadata", projectIl2cppMetadataView),
+  retain("inspect_apk_signature", projectApkSignatureView),
+  retain("inspect_model_artifact", projectModelArtifactView),
+  retain("inspect_gpu_code_objects", projectGpuCodeObjectsView),
+  retain("match_native_functions", projectNativeFunctionMatchingView),
+  retain("compare_source_to_bundle", projectSourceToBundleView),
+  retain("inspect_api_contract", projectApiContractView),
+  retain("inspect_playwright_trace", projectPlaywrightTraceView),
+  retain(
+    "compare_static_and_observed_endpoints",
+    projectEndpointComparisonView,
+  ),
+  retain("trace_application_feature", projectFeatureTraceView),
+  retain("batch_decompile", projectBatchDecompileView),
+  retain("inspect_artifact", projectArtifactInventoryView),
+  retain("inventory_artifact", projectArtifactInventoryView),
+  retain("analyze_web_bundle", projectWebBundleView),
+  retain("inspect_web_page", projectWebPageView),
+  retain("observe_web_execution", projectWebExecutionView),
+  retain("decode_android_resources", projectApktoolResourcesView),
+  retain("trace_android_references", projectAndroidReferencesView),
+  retain("extract_artifact", projectArtifactExtractionView),
+  retain("trace_web_source_location", projectWebSourceLocationView),
+]);
+
+/** Budgets retained across source admission and the selected grouping projection. */
+export interface AnalysisViewAccumulators {
+  readonly apiSurface?: WebNetworkApiSurfaceAccumulator | undefined;
+  readonly manifest?: EnvironmentManifestAccumulator | undefined;
+  readonly state?: EnvironmentStateAccumulator | undefined;
+}
+
+/** Prepare one view's source admission and projection under the same owned budget. */
+export const prepareAnalysisViewProjection = (
+  view: AnalysisViewRequest,
+): {
+  admitInlineEvidence(value: unknown): Result<void, AnalysisError>;
+  /**
+   * `evidenceJsonPageBytes` bounds an evidence-json page whose `limit` is
+   * omitted, in escaped UTF-8 bytes of its text; other views ignore it.
+   */
+  project(
+    parent: AnalysisViewParent,
+    evidenceJsonPageBytes: number,
+  ): Result<AnalysisViewResult, AnalysisError>;
+} => {
+  const accumulators: AnalysisViewAccumulators = {
+    apiSurface:
+      view.kind === "api-surface"
+        ? createApiSurfaceAccumulator(view)
+        : undefined,
+    manifest:
+      view.kind === "environment-manifest"
+        ? createEnvironmentManifestAccumulator(view)
+        : undefined,
+    state:
+      view.kind === "environment-state" || view.kind === "environment-coverage"
+        ? createEnvironmentStateAccumulator(view)
+        : undefined,
+  };
+  const accumulator =
+    accumulators.apiSurface ?? accumulators.manifest ?? accumulators.state;
+  return {
+    admitInlineEvidence: (value) =>
+      accumulator === undefined
+        ? admitAnalysisViewData(value, true)
+        : accumulator.admitInlineEvidence(value),
+    project: (parent, evidenceJsonPageBytes) =>
+      projectAnalysisView(parent, view, accumulators, evidenceJsonPageBytes),
+  };
 };
 
 /** Project one selected view from authenticated parent analysis Evidence. */
 export const projectAnalysisView = (
   parent: AnalysisViewParent,
   view: AnalysisViewRequest,
+  accumulators: AnalysisViewAccumulators = {},
+  /**
+   * Text bytes of an evidence-json page with `limit` omitted. The delivering
+   * application sizes it to the agent result budget beside the page's view
+   * Evidence; without it, a page holds one character.
+   */
+  evidenceJsonPageBytes = 1,
 ): Result<AnalysisViewResult, AnalysisError> => {
-  const digest = parentDigest(parent.evidenceId);
-  if (!digestSchema.safeParse(digest).success)
+  if (!parentEvidenceIdSchema.safeParse(parent.evidenceId).success)
     return err(
       analysisViewInputError([
         {
@@ -311,31 +375,69 @@ export const projectAnalysisView = (
         },
       ]),
     );
-  if (parent.operation === "inspect_binary_layout") {
-    const layout = binaryLayoutSchema.safeParse(parent.normalizedResult);
-    if (!layout.success)
-      return err(
-        analysisViewInputError([
-          {
-            path: ["source"],
-            reason: "invalid_value",
-            message:
-              "Parent Evidence result does not match inspect_binary_layout.",
-          },
-        ]),
-      );
-    const projected = projectBinaryLayoutView(parent, layout.data, view);
-    return projected.ok ? ok(sealAnalysisView(projected.value)) : projected;
-  }
-  if (parent.operation === "analyze_javascript_application") {
-    const analysis = parseJavaScriptParent(parent.normalizedResult);
-    if (!analysis.ok) return analysis;
-    const projected = projectJavaScriptApplicationView(
-      parent,
-      analysis.value,
-      view,
+  const expectedPredicate =
+    parent.operation === "match_native_functions"
+      ? NATIVE_FUNCTION_MATCHING_PREDICATE
+      : parent.operation === "analyze_function" ||
+          parent.operation === "procedure_references" ||
+          parent.operation === "procedure_pseudo_code" ||
+          parent.operation === "inspect_native_instruction" ||
+          parent.operation === "trace_feature" ||
+          parent.operation === "batch_decompile" ||
+          isNativeObservationOperation(parent.operation) ||
+          isNativeInventoryOperation(parent.operation)
+        ? ANALYSIS_EVIDENCE_PREDICATE
+        : undefined;
+  if (
+    expectedPredicate !== undefined &&
+    parent.predicateType !== expectedPredicate
+  )
+    return err(
+      analysisViewInputError([
+        {
+          path: ["source", "predicate_type"],
+          reason: "invalid_value",
+          expected: expectedPredicate,
+          message: `${parent.operation} requires ${expectedPredicate} Evidence; received ${parent.predicateType}.`,
+        },
+      ]),
     );
-    return projected.ok ? ok(sealAnalysisView(projected.value)) : projected;
-  }
-  return err(unsupportedParent(parent));
+  const projected = projectSelectedAnalysisView(
+    parent,
+    view,
+    accumulators,
+    evidenceJsonPageBytes,
+  );
+  return projected.ok ? ok(sealAnalysisView(projected.value)) : projected;
+};
+
+const projectSelectedAnalysisView = (
+  parent: AnalysisViewParent,
+  view: AnalysisViewRequest,
+  accumulators: AnalysisViewAccumulators,
+  evidenceJsonPageBytes: number,
+): Result<UnsignedAnalysisView, AnalysisError> => {
+  if (view.kind === "cyclonedx") return projectCycloneDxView(parent, view);
+  if (view.kind === "recorded-array")
+    return projectRecordedArrayView(parent, view);
+  if (view.kind === "evidence-json")
+    return projectEvidenceJsonView(parent, view, evidenceJsonPageBytes);
+  if (view.kind === "javascript-routes")
+    return projectJavaScriptRoutesView(parent, view);
+  if (view.kind === "web-bundle") return projectWebBundleView(parent, view);
+  if (view.kind === "api-surface")
+    return projectWebNetworkApiSurfaceView(
+      parent,
+      view,
+      accumulators.apiSurface,
+    );
+  if (view.kind === "environment-manifest")
+    return projectEnvironmentManifestView(parent, view, accumulators.manifest);
+  if (view.kind === "environment-coverage")
+    return projectEnvironmentCoverageView(parent, view, accumulators.state);
+  if (view.kind === "environment-state")
+    return projectEnvironmentStateView(parent, view, accumulators.state);
+  const project = retainedViewProjectors.get(parent.operation);
+  if (project !== undefined) return project(parent, view);
+  return err(unsupportedParent(parent, view));
 };
